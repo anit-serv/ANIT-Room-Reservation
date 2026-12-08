@@ -359,6 +359,9 @@ export default function NobuRoomSettings() {
                     追加日: <strong>{change.extraDates?.length ?? 0}件</strong>
                     {' / '}
                     除外日: <strong>{change.excludedDates?.length ?? 0}件</strong>
+                    {change.excludedDates?.length > 0 && (
+                      <p className="mt-1 break-words">{[...change.excludedDates].sort().join('、')}</p>
+                    )}
                   </div>
                   <div className="flex gap-2 shrink-0">
                     <button

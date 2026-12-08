@@ -2534,9 +2534,10 @@ async function handleKobuSettings(req: VercelRequest, res: VercelResponse) {
   }
 
   if (req.method === 'GET') {
+    const today = todayJST()
     const [doc, scheduledChanges] = await Promise.all([
       db.collection('settings').doc('kobu').get(),
-      listPendingFacilitySettingsChanges(db, 'kobu', todayJST()),
+      listPendingFacilitySettingsChanges(db, 'kobu', today),
     ])
     const data = doc.exists ? doc.data()! : {}
 
@@ -2548,12 +2549,20 @@ async function handleKobuSettings(req: VercelRequest, res: VercelResponse) {
       timeSlots = [{ label: `${open}〜${close}`, value: `${open}-${close}` }]
     }
 
-    return res.status(200).json({
+    const activeSettings = await resolveFacilitySettingsForDate(db, 'kobu', today, {
       availableDays:   data.availableDays  ?? DEFAULTS.availableDays,
       extraDates:      data.extraDates     ?? DEFAULTS.extraDates,
       excludedDates:   data.excludedDates  ?? DEFAULTS.excludedDates,
       timeSlots:       (timeSlots ?? DEFAULTS.timeSlots).filter((s: any) => !s.deleted),
       perDaySchedule:  data.perDaySchedule ?? DEFAULTS.perDaySchedule,
+    })
+
+    return res.status(200).json({
+      availableDays:   activeSettings.availableDays,
+      extraDates:      activeSettings.extraDates,
+      excludedDates:   activeSettings.excludedDates,
+      timeSlots:       activeSettings.timeSlots,
+      perDaySchedule:  activeSettings.perDaySchedule,
       timePresets:     data.timePresets    ?? [],
       scheduledChanges,
     })
@@ -2816,9 +2825,10 @@ async function handleNobuRoomSettings(req: VercelRequest, res: VercelResponse) {
   }
 
   if (req.method === 'GET') {
+    const today = todayJST()
     const [doc, scheduledChanges] = await Promise.all([
       db.collection('settings').doc('nobu-room').get(),
-      listPendingFacilitySettingsChanges(db, 'nobu-room', todayJST()),
+      listPendingFacilitySettingsChanges(db, 'nobu-room', today),
     ])
     const data = doc.exists ? doc.data()! : {}
 
@@ -2829,12 +2839,20 @@ async function handleNobuRoomSettings(req: VercelRequest, res: VercelResponse) {
       timeSlots = [{ label: `${open}〜${close}`, value: `${open}-${close}` }]
     }
 
-    return res.status(200).json({
+    const activeSettings = await resolveFacilitySettingsForDate(db, 'nobu-room', today, {
       availableDays:   data.availableDays  ?? NR_DEFAULTS.availableDays,
       extraDates:      data.extraDates     ?? NR_DEFAULTS.extraDates,
       excludedDates:   data.excludedDates  ?? NR_DEFAULTS.excludedDates,
       timeSlots:       (timeSlots ?? NR_DEFAULTS.timeSlots).filter((s: any) => !s.deleted),
       perDaySchedule:  data.perDaySchedule ?? NR_DEFAULTS.perDaySchedule,
+    })
+
+    return res.status(200).json({
+      availableDays:   activeSettings.availableDays,
+      extraDates:      activeSettings.extraDates,
+      excludedDates:   activeSettings.excludedDates,
+      timeSlots:       activeSettings.timeSlots,
+      perDaySchedule:  activeSettings.perDaySchedule,
       timePresets:     data.timePresets    ?? [],
       scheduledChanges,
     })
