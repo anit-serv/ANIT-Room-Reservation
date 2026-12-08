@@ -17,7 +17,7 @@ class FakeFirestore {
       if (this.failCommit?.(writes)) { this.failCommit = null; throw new Error('Injected DB commit failure') }
       for (const [kind, ref, data, opts] of writes) {
         if (kind === 'delete') this.rows.delete(ref.path)
-        else this.rows.set(ref.path, opts?.merge ? { ...this.rows.get(ref.path), ...data } : data)
+        else this.rows.set(ref.path, opts?.merge || opts?.mergeFields ? { ...this.rows.get(ref.path), ...data } : data)
       }
       return result
     })

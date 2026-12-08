@@ -126,9 +126,9 @@ export default function PerDayScheduleEditor({
         通常と異なる時間枠を適用する日だけ登録します。適用順: 特定日 &gt; 曜日ルール &gt; デフォルト時間枠
       </p>
 
-      {hasRules && !schedule.enabled && (
+      {(immediateDateRules ? weekdayRules.length > 0 : hasRules) && !schedule.enabled && (
         <div className="banner-warn mb-4">
-          保存済みのルールは現在無効です。
+          {immediateDateRules ? '保存済みの曜日ルールは現在無効です。' : '保存済みのルールは現在無効です。'}
           <button type="button" className="btn-outline w-auto px-3 py-1 ml-3 text-[0.8rem]"
             onClick={() => onChange({ ...schedule, enabled: true })}>
             ルールを有効にする

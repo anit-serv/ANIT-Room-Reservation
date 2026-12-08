@@ -18,18 +18,26 @@ function sortedDates(dates: string[] | undefined): string {
 export function countFacilitySettingsChanges(
   baseline: FacilitySettingsValues | null,
   draft: FacilitySettingsValues,
+  datedBaseline: FacilitySettingsValues | null,
   effectiveFrom?: string,
   previousEffectiveFrom?: string | null,
-): number {
-  if (!baseline) return 0
-  return [
+) {
+  if (!baseline || !datedBaseline) return { recurring: 0, dated: 0 }
+
+  const baselineSchedule = baseline.perDaySchedule ?? emptySchedule
+  const recurring = [
     JSON.stringify([...draft.availableDays].sort()) !== JSON.stringify([...(baseline.availableDays ?? [])].sort()),
-    sortedDates(draft.extraDates) !== sortedDates(baseline.extraDates),
-    sortedDates(draft.excludedDates) !== sortedDates(baseline.excludedDates),
     JSON.stringify(draft.timeSlots) !== JSON.stringify(baseline.timeSlots ?? []),
-    JSON.stringify(draft.perDaySchedule) !== JSON.stringify(baseline.perDaySchedule ?? emptySchedule),
+    JSON.stringify(draft.perDaySchedule.byWeekday) !== JSON.stringify(baselineSchedule.byWeekday) ||
+      (Object.keys(draft.perDaySchedule.byWeekday).length > 0 && draft.perDaySchedule.enabled !== baselineSchedule.enabled),
     previousEffectiveFrom != null && effectiveFrom !== previousEffectiveFrom,
   ].filter(Boolean).length
+  const dated = [
+    sortedDates(draft.extraDates) !== sortedDates(datedBaseline.extraDates),
+    sortedDates(draft.excludedDates) !== sortedDates(datedBaseline.excludedDates),
+    JSON.stringify(draft.perDaySchedule.byDate) !== JSON.stringify((datedBaseline.perDaySchedule ?? emptySchedule).byDate),
+  ].filter(Boolean).length
+  return { recurring, dated }
 }
 
 export default function FacilitySettingsChanges({ count }: { count: number }) {

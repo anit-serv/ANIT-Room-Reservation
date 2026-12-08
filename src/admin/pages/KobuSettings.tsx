@@ -9,6 +9,7 @@ import ConfirmDialog from '../../components/ConfirmDialog'
 import DatePicker from '../../components/DatePicker'
 import { useToast } from '../../contexts/ToastContext'
 import FacilitySettingsChanges, { countFacilitySettingsChanges } from '../components/FacilitySettingsChanges'
+import { facilityDateSelection } from '../facilityDateSelection'
 
 type KobuSettingsCore = {
   availableDays:  number[]
@@ -130,7 +131,13 @@ export default function KobuSettings() {
   const scheduledChanges = current?.scheduledChanges ?? []
 
   function loadScheduledForEdit(change: KobuSettingsCore & { effectiveFrom: string }) {
-    applyToForm(change)
+    if (!current) return
+    applyToForm({
+      ...change,
+      extraDates: current.extraDates,
+      excludedDates: current.excludedDates,
+      perDaySchedule: { ...change.perDaySchedule, byDate: current.perDaySchedule.byDate },
+    })
     setEffectiveFrom(change.effectiveFrom)
     setEditingScheduled(true)
     setEditingScheduledDate(change.effectiveFrom)
@@ -151,18 +158,28 @@ export default function KobuSettings() {
     )
   }
 
-  const changeCount = useMemo(() => {
+  const changes = useMemo(() => {
     const baseline = editingScheduled
       ? scheduledChanges.find((change) => change.effectiveFrom === editingScheduledDate) ?? current
       : current
     return countFacilitySettingsChanges(
       baseline,
       { availableDays, extraDates, excludedDates, timeSlots, perDaySchedule },
+      current,
       effectiveFrom,
       editingScheduled ? editingScheduledDate : null,
     )
   }, [current, scheduledChanges, editingScheduled, editingScheduledDate, availableDays, extraDates, excludedDates, timeSlots, perDaySchedule, effectiveFrom])
+  const changeCount = changes.recurring + changes.dated
   const isDirty = changeCount > 0
+  const { isExtraDateDisabled, isExcludedDateDisabled } = facilityDateSelection(
+    current?.availableDays ?? availableDays,
+    scheduledChanges,
+    changes.recurring > 0 && effectiveFrom ? { effectiveFrom, availableDays } : null,
+    editingScheduledDate,
+    extraDates,
+    excludedDates,
+  )
 
   const effectiveDirty = isDirty
 
@@ -180,31 +197,36 @@ export default function KobuSettings() {
 
   const hasDateOverlap      = extraDates.some((d) => excludedDates.includes(d))
   const defaultConflicts    = findConflicts(timeSlots)
-  const hasOverrideConflict = findAllConflicts(perDaySchedule)
-  const earlyExtraDates    = extraDates.filter((d) => d < effectiveFrom)
-  const earlyExcludedDates = excludedDates.filter((d) => d < effectiveFrom)
-  const earlyPerDayDates   = Object.keys(perDaySchedule.byDate ?? {}).filter((d) => d < effectiveFrom)
 
   function goToConfirm() {
     if (!isDirty) return
     setMessage(null)
-    if (timeSlots.length === 0 || timeSlots.some((s) => !s.label.trim() || !s.value.trim())) {
+    if (changes.recurring > 0 && (timeSlots.length === 0 || timeSlots.some((s) => !s.label.trim() || !s.value.trim()))) {
       setMessage({ type: 'error', text: '営業時間枠を全て入力してください' })
       return
     }
-    if (defaultConflicts.size > 0) {
+    if (changes.recurring > 0 && defaultConflicts.size > 0) {
       setMessage({ type: 'error', text: '営業時間枠が重複しています' })
       return
     }
-    if (hasOverrideConflict) {
+    if (findAllConflicts({
+      ...perDaySchedule,
+      byWeekday: changes.recurring > 0 ? perDaySchedule.byWeekday : {},
+      byDate: changes.dated > 0 ? perDaySchedule.byDate : {},
+    })) {
       setMessage({ type: 'error', text: '曜日/日付別の営業時間に未入力または重複があります' })
       return
     }
-    if (hasDateOverlap) {
+    if (changes.dated > 0 && hasDateOverlap) {
       setMessage({ type: 'error', text: '同じ日付が追加日と除外日の両方に指定されています' })
       return
     }
-    if (!effectiveFrom || effectiveFrom < todayJST()) {
+    if (extraDates.some((date) => !current?.extraDates.includes(date) && isExtraDateDisabled(date)) ||
+        excludedDates.some((date) => !current?.excludedDates.includes(date) && isExcludedDateDisabled(date))) {
+      setMessage({ type: 'error', text: '追加日・除外日を、対象日の登録可能曜日に合わせて選び直してください' })
+      return
+    }
+    if (changes.recurring > 0 && (!effectiveFrom || effectiveFrom < todayJST())) {
       setMessage({ type: 'error', text: '適用日は今日以降を指定してください' })
       return
     }
@@ -217,19 +239,25 @@ export default function KobuSettings() {
       const res = await adminFetch('/api/admin/kobu-settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ availableDays, extraDates, excludedDates, timeSlots, perDaySchedule, effectiveFrom }),
+        body: JSON.stringify({
+          availableDays, extraDates, excludedDates, timeSlots, perDaySchedule, effectiveFrom,
+          previousEffectiveFrom: editingScheduledDate,
+          saveRecurring: changes.recurring > 0,
+          saveDated: changes.dated > 0,
+        }),
       })
       if (!res.ok) throw new Error((await res.json()).error ?? '保存に失敗しました')
       const result = await res.json()
       showToast(
-        effectiveFrom === todayJST()
-          ? '設定を保存しました（本日から適用）'
-          : `設定を保存しました（${result.effectiveFrom} から適用予定）`
+        result.effectiveFrom
+          ? `設定を保存しました（${result.effectiveFrom} 以降の予約に適用）`
+          : '日付別の設定を反映しました'
       )
       setEditingScheduled(false)
       setEditingScheduledDate(null)
       setStep('editing')
-      load(true)
+      setEffectiveFrom(todayJST())
+      await load(true)
     } catch (err: any) {
       setMessage({ type: 'error', text: err.message })
       setStep('editing')
@@ -246,7 +274,8 @@ export default function KobuSettings() {
     showToast('予約済みの変更を取り消しました')
     setEditingScheduled(false)
     setEditingScheduledDate(null)
-    load(true)
+    setEffectiveFrom(todayJST())
+    await load(true)
   }
 
   if (step === 'confirming') return (
@@ -263,7 +292,7 @@ export default function KobuSettings() {
         <table className="w-full text-[0.9rem]">
           <tbody>
             {([
-              ['適用日',       effectiveFrom],
+              ['適用日',       changes.recurring > 0 ? effectiveFrom : '即時反映'],
               ['利用可能曜日', availableDays.length === 0 ? 'なし' : availableDays.map(d => WEEK_DAYS[d]).join('・')],
               ['営業時間枠',   `${timeSlots.length}件`],
               ['追加日',       `${extraDates.length}件`],
@@ -325,13 +354,6 @@ export default function KobuSettings() {
                     適用日: <strong>{change.effectiveFrom}</strong>
                     {' / '}
                     曜日: <strong>{change.availableDays.map((d) => WEEK_DAYS[d]).join('・') || 'なし'}</strong>
-                    {' / '}
-                    追加日: <strong>{change.extraDates?.length ?? 0}件</strong>
-                    {' / '}
-                    除外日: <strong>{change.excludedDates?.length ?? 0}件</strong>
-                    {change.excludedDates?.length > 0 && (
-                      <p className="mt-1 break-words">{[...change.excludedDates].sort().join('、')}</p>
-                    )}
                   </div>
                   <div className="flex gap-2 shrink-0">
                     <button
@@ -408,21 +430,16 @@ export default function KobuSettings() {
           presets={presets}
           onSavePreset={savePreset}
           onDeletePreset={deletePreset}
+          immediateDateRules
         />
-        {earlyPerDayDates.length > 0 && (
-          <p className="mt-3 text-warn text-[0.85rem]">
-            <span className="icon icon-sm align-middle">warning</span>
-            {' '}特定日ルールに適用日（{effectiveFrom}）より前の日付が含まれています。これらは設定の対象外です：{earlyPerDayDates.join('、')}
-          </p>
-        )}
         </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="admin-card">
-          <h2 className="text-base font-bold mb-3">追加日</h2>
+          <h2 className="text-base font-bold mb-3">追加日 <span className="text-xs font-medium text-brand">即時反映</span></h2>
           <p className="text-[0.85rem] text-ink-sub mb-3">
-            上記の曜日に該当しない日でも、ここに追加した日は予約可能になります。
+            登録不可能曜日のうち、除外日に指定されていない日を追加できます。
           </p>
           <DateListEditor
             dates={extraDates}
@@ -430,22 +447,14 @@ export default function KobuSettings() {
             min={todayJST()}
             emptyText="追加日なし"
             label="予約可能にする日を選択"
-            conflictDates={excludedDates}
-            conflictLabel="除外日"
-            onMoveConflict={(date) => setExcludedDates((prev) => prev.filter((d) => d !== date))}
+            isDateDisabled={isExtraDateDisabled}
           />
-          {earlyExtraDates.length > 0 && (
-            <p className="mt-2 text-warn text-[0.85rem]">
-              <span className="icon icon-sm align-middle">warning</span>
-              {' '}適用日（{effectiveFrom}）より前の日付が含まれています。これらは設定の対象外です：{earlyExtraDates.join('、')}
-            </p>
-          )}
         </div>
 
         <div className="admin-card">
-          <h2 className="text-base font-bold mb-3">除外日</h2>
+          <h2 className="text-base font-bold mb-3">除外日 <span className="text-xs font-medium text-brand">即時反映</span></h2>
           <p className="text-[0.85rem] text-ink-sub mb-3">
-            通常は予約可能曜日でも、ここに登録した日は予約できなくなります（祝日や臨時休業など）。
+            登録可能曜日のうち、追加日に指定されていない日を除外できます。
           </p>
           <DateListEditor
             dates={excludedDates}
@@ -453,16 +462,9 @@ export default function KobuSettings() {
             min={todayJST()}
             emptyText="除外日なし"
             label="予約不可にする日を選択"
-            conflictDates={extraDates}
-            conflictLabel="追加日"
-            onMoveConflict={(date) => setExtraDates((prev) => prev.filter((d) => d !== date))}
+            isDateDisabled={isExcludedDateDisabled}
           />
-          {earlyExcludedDates.length > 0 && (
-            <p className="mt-2 text-warn text-[0.85rem]">
-              <span className="icon icon-sm align-middle">warning</span>
-              {' '}適用日（{effectiveFrom}）より前の日付が含まれています。これらは設定の対象外です：{earlyExcludedDates.join('、')}
-            </p>
-          )}
+
           {hasDateOverlap && (
             <p className="mt-2 text-danger text-[0.85rem]">
               <span className="icon icon-sm align-middle">warning</span>
@@ -475,7 +477,7 @@ export default function KobuSettings() {
       <div className="admin-card">
         <h2 className="text-base font-bold mb-3">適用日</h2>
         <p className="text-[0.85rem] text-ink-sub mb-3">
-          今日の日付を指定すると即時反映されます。将来の日付を指定すると、その日から設定が適用されます。
+          営業曜日、通常の時間枠、曜日別ルールは、指定日以降の予約に適用します。追加日・除外日・特定日ルールは保存時に反映します。
         </p>
         <DatePicker value={effectiveFrom} onChange={setEffectiveFrom} min={todayJST()} />
       </div>

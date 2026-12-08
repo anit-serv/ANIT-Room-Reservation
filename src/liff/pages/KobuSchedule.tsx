@@ -31,6 +31,8 @@ type KobuSettings = {
   timeSlots:      TimeSlot[]
   perDaySchedule: PerDaySchedule
   timePresets?:   TimePreset[]
+  hasImmediateDateRules?: boolean
+  scheduledChanges?: (KobuSettings & { effectiveFrom: string })[]
 }
 
 type BookingBlock = { id: string; userId: string; bandName: string; startTime: string; endTime: string }
@@ -81,19 +83,26 @@ function formatDate(dateStr: string) {
   return { md: `${d.getUTCMonth() + 1}/${d.getUTCDate()}`, wd: WEEK_DAYS_JP[d.getUTCDay()] }
 }
 
+function settingsForDate(date: string, settings: KobuSettings): KobuSettings {
+  return settings.scheduledChanges?.reduce<KobuSettings>((current, change) =>
+    change.effectiveFrom <= date ? change : current, settings) ?? settings
+}
+
 // ─── 予約可能チェック ──────────────────────────────────
 function isDateAvailable(date: string, settings: KobuSettings, today: string, maxDate: string): boolean {
   if (date < today || date > maxDate) return false
-  if (settings.excludedDates.includes(date)) return false
+  const effective = settingsForDate(date, settings)
+  if (effective.excludedDates.includes(date)) return false
   const wd = new Date(date + 'T00:00:00Z').getUTCDay()
-  return settings.availableDays.includes(wd) || settings.extraDates.includes(date)
+  return effective.availableDays.includes(wd) || effective.extraDates.includes(date)
 }
 
 // ─── タイムスロットユーティリティ ────────────────────
 function getEffectiveSlots(date: string, settings: KobuSettings): TimeSlot[] {
-  const { perDaySchedule, timeSlots } = settings
+  const { perDaySchedule, timeSlots, hasImmediateDateRules } = settingsForDate(date, settings)
+  const datedSlots = perDaySchedule?.byDate?.[date]
+  if ((hasImmediateDateRules || perDaySchedule?.enabled) && datedSlots?.length) return datedSlots
   if (!perDaySchedule?.enabled) return timeSlots ?? []
-  if (perDaySchedule.byDate?.[date]?.length)  return perDaySchedule.byDate[date]
   const wd = String(new Date(date + 'T00:00:00Z').getUTCDay())
   if (perDaySchedule.byWeekday?.[wd]?.length) return perDaySchedule.byWeekday[wd]
   return timeSlots ?? []
@@ -664,7 +673,12 @@ export default function KobuSchedule({ profile, initialEdit, initialFocus, onEdi
   }
 
   // ─── 表示範囲の計算 ───────────────────────────────────
-  const { open: openMin, close: closeMin } = slotsRange(settings?.timeSlots ?? [])
+  const displayedSlots = settings
+    ? [weekStart, outgoingWeek].flatMap((start) => start
+      ? Array.from({ length: 7 }, (_, i) => getEffectiveSlots(addDays(start, i), settings)).flat()
+      : [])
+    : []
+  const { open: openMin, close: closeMin } = slotsRange(displayedSlots)
   const dispStart = openMin  - 60  // 1時間前
   const dispEnd   = closeMin + 60  // 1時間後
   const totalDisp = dispEnd - dispStart

@@ -107,28 +107,11 @@ async function handleCreate(req: VercelRequest, res: VercelResponse) {
       timeSlots:      baseTimeSlots.filter((s: any) => !s.deleted),
       perDaySchedule: baseData.perDaySchedule ?? { enabled: false, byWeekday: {}, byDate: {} },
     }
-    const settings = await resolveFacilitySettingsForDate(db, cfg.settingsDoc, date, baseDefaults)
-
-    const availableDays: number[] = settings.availableDays
-    const extraDates: string[]    = settings.extraDates
-    const excludedDates: string[] = settings.excludedDates
-    const dateObj   = new Date(date + 'T00:00:00Z')
-    const dayOfWeek = dateObj.getUTCDay()
-    // 施設（工部室・農部室）には dayOverride が存在しないため、標準の曜日・追加日・除外日のみチェック
-    const isAvailable = (availableDays.includes(dayOfWeek) || extraDates.includes(date)) && !excludedDates.includes(date)
-    if (!isAvailable)
+    const settings = await resolveFacilitySettingsForDate(db, cfg.settingsDoc, date, baseDefaults, baseData)
+    if (!isDateAvailableBySettings(date, settings))
       return res.status(400).json({ error: `この日は${cfg.label}を予約できません` })
 
-    let timeSlots: { label: string; value: string }[] = settings.timeSlots
-    const perDay = settings.perDaySchedule
-    if (perDay?.enabled) {
-      const byDate = perDay.byDate?.[date]
-      if (byDate?.length) timeSlots = byDate
-      else {
-        const byWd = perDay.byWeekday?.[String(dayOfWeek)]
-        if (byWd?.length) timeSlots = byWd
-      }
-    }
+    let timeSlots = pickTimeSlotsForDate(date, settings)
     if (cfg.settingsDoc === 'nobu-room') {
       timeSlots = await pickNobuRoomTimeSlotsForDate(db, date, timeSlots)
     }
@@ -274,7 +257,7 @@ async function handleAll(req: VercelRequest, res: VercelResponse) {
       })
       const seikyoByDate = await resolveReservationSettingsForDates(db, dates)
       availableSlotsByDate = Object.fromEntries(await Promise.all(dates.map(async (date) => {
-        const settings = await resolveFacilitySettingsForDate(db, 'nobu-room', date, baseDefaults)
+        const settings = await resolveFacilitySettingsForDate(db, 'nobu-room', date, baseDefaults, baseData)
         const slots = isDateAvailableBySettings(date, settings) ? pickTimeSlotsForDate(date, settings) : []
         const seikyo = seikyoByDate[date]
         const blocked = isDateAvailableBySettings(date, seikyo) ? pickTimeSlotsForDate(date, seikyo) : []
@@ -289,26 +272,6 @@ async function handleAll(req: VercelRequest, res: VercelResponse) {
 
 // ─── ヘルパー ─────────────────────────────────────────
 type SlotRange = { start: string; end: string }
-
-function getEffectiveSlots(date: string, settings: any): SlotRange[] {
-  let slots: { label: string; value: string; deleted?: boolean }[] = settings.timeSlots ?? []
-  slots = slots.filter((s) => !s.deleted)
-  if (!slots.length && (settings.openTime || settings.closeTime))
-    slots = [{ label: '', value: `${settings.openTime ?? '08:00'}-${settings.closeTime ?? '20:00'}` }]
-  if (!slots.length) slots = [{ label: '', value: '08:00-20:00' }]
-
-  const dow    = new Date(date + 'T00:00:00Z').getUTCDay()
-  const perDay = settings.perDaySchedule
-  if (perDay?.enabled) {
-    const byDate = perDay.byDate?.[date]
-    if (byDate?.length) slots = byDate
-    else {
-      const byWd = perDay.byWeekday?.[String(dow)]
-      if (byWd?.length) slots = byWd
-    }
-  }
-  return slots.map((s) => { const [start, end] = s.value.split('-'); return { start, end } })
-}
 
 function findSlotStart(time: string, slots: SlotRange[]): string | null {
   const t = timeToMinutes(time)
@@ -403,18 +366,21 @@ async function handleModify(req: VercelRequest, res: VercelResponse, docId: stri
       return res.status(200).json({ success: true })
 
     const baseData = settingsDoc.data() ?? {}
+    const baseSlots = baseData.timeSlots ?? [{
+      label: '営業時間枠',
+      value: `${baseData.openTime ?? '08:00'}-${baseData.closeTime ?? '20:00'}`,
+    }]
     const resolvedSettings = await resolveFacilitySettingsForDate(db, cfg.settingsDoc, data.date, {
       availableDays: baseData.availableDays ?? [0, 1, 2, 3, 4, 5, 6],
       extraDates: baseData.extraDates ?? [],
       excludedDates: baseData.excludedDates ?? [],
-      timeSlots: baseData.timeSlots ?? [{ label: '8:00~20:00', value: '08:00-20:00' }],
+      timeSlots: baseSlots.filter((slot: { deleted?: boolean }) => !slot.deleted),
       perDaySchedule: baseData.perDaySchedule ?? { enabled: false, byWeekday: {}, byDate: {} },
-    })
-    const effectiveSlots = getEffectiveSlots(data.date, resolvedSettings)
+    }, baseData)
+    const effectiveSlots = pickTimeSlotsForDate(data.date, resolvedSettings)
     const availableSlots = cfg.settingsDoc === 'nobu-room'
-      ? await pickNobuRoomTimeSlotsForDate(db, data.date,
-        effectiveSlots.map(({ start, end }) => ({ label: `${start}〜${end}`, value: `${start}-${end}` })))
-      : effectiveSlots.map(({ start, end }) => ({ label: `${start}〜${end}`, value: `${start}-${end}` }))
+      ? await pickNobuRoomTimeSlotsForDate(db, data.date, effectiveSlots)
+      : effectiveSlots
     const slots = availableSlots.map((slot) => {
       const [start, end] = slot.value.split('-')
       return { start, end }

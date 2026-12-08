@@ -1,5 +1,6 @@
 import { isFirestoreQuotaError, DATABASE_QUOTA_MESSAGE, SERVICE_UNAVAILABLE_MESSAGE } from '../lib/serviceErrors'
 import { prepareOperationPlans } from '../lib/operationPlanStore'
+import { prepareFacilityDateMirror } from '../lib/facilityDateMirror'
 import type { PlanWarning, OperationImpact } from '../lib/operationPlan'
 import { VercelRequest, VercelResponse } from '@vercel/node'
 import * as admin from 'firebase-admin'
@@ -21,7 +22,9 @@ import {
   getPendingReservationSettingsChange,
   getReservationLotteryOverride,
   listFacilitySettingsVersions,
-  listPendingFacilitySettingsChanges,
+  facilityDatedSettings,
+  readImmediateDatedSettings,
+  withImmediateDatedSettings,
   listPendingReservationSettingsChanges,
   listReservationDayOverrides,
   listReservationLotteryOverrides,
@@ -514,7 +517,10 @@ async function buildReservationAvailableDates(): Promise<DateOption[]> {
 
 async function getFacilityBaseSettings(settingDocId: string): Promise<SettingsCore> {
   const doc = await db.collection('settings').doc(settingDocId).get()
-  const data = doc.exists ? doc.data()! : {}
+  return facilityBaseSettings(doc.data() ?? {})
+}
+
+function facilityBaseSettings(data: FirebaseFirestore.DocumentData): SettingsCore {
   let timeSlots = data.timeSlots as TimeSlot[] | undefined
   if ((!timeSlots || timeSlots.length === 0) && (data.openTime || data.closeTime)) {
     const open = data.openTime ?? '08:00'
@@ -716,9 +722,9 @@ async function handleSettings(req: VercelRequest, res: VercelResponse, preview =
     const validated = validateSettings(req.body)
     if (typeof validated === 'string') return res.status(400).json({ error: validated })
 
-    const { effectiveFrom, lotteryTime, lotteryTimeOverrides, roomPreferenceEnabled, applyRecurring, applyDated } = (req.body ?? {}) as {
+    const { effectiveFrom, lotteryTime, lotteryTimeOverrides, roomPreferenceEnabled, applyRecurring, applyDated, mirrorDateChanges } = (req.body ?? {}) as {
       effectiveFrom?: string; lotteryTime?: string; lotteryTimeOverrides?: { byWeekday?: Record<string, string>; byDate?: Record<string, string>; notifyByWeekday?: Record<string, string>; notifyByDate?: Record<string, string> }; roomPreferenceEnabled?: boolean;
-      applyRecurring?: boolean; applyDated?: boolean
+      applyRecurring?: boolean; applyDated?: boolean; mirrorDateChanges?: boolean
     }
     const saveRecurring = applyRecurring !== false
     const saveDated = applyDated !== false
@@ -786,7 +792,10 @@ async function handleSettings(req: VercelRequest, res: VercelResponse, preview =
     }
     let operationWarnings: PlanWarning[] = []
     let affectedOperations: OperationImpact[] = []
-    await db.runTransaction(async batch => {
+    const mirrored = await db.runTransaction(async batch => {
+      const mirror = saveDated && mirrorDateChanges === true
+        ? await prepareFacilityDateMirror(db, batch, 'reservation', todayJST(), validated)
+        : null
       const plans = saveRecurring ? await prepareOperationPlans(db, batch, proposedVersion, undefined, undefined, proposedDatedSettings) : null
       // All transactional reads finish before settings, plans and queue entries are written.
       operationWarnings = plans?.warnings ?? []
@@ -833,6 +842,11 @@ async function handleSettings(req: VercelRequest, res: VercelResponse, preview =
       for (const override of legacyLotteryOverrides) {
         batch.delete(docRef.collection('lotteryOverrides').doc(override.date))
       }
+      if (mirror) {
+        batch.set(mirror.ref, { immediateDatedSettings: mirror.immediateDatedSettings },
+          { mergeFields: ['immediateDatedSettings'] })
+      }
+      return Boolean(mirror)
     })
     let cronWarning: string | undefined
     try {
@@ -851,12 +865,12 @@ async function handleSettings(req: VercelRequest, res: VercelResponse, preview =
       cronWarning = '設定は保存されましたが、抽選スケジュールを更新できませんでした。通知状況を確認してください。'
     }
     try {
-      await audit(me, 'settings.schedule', { targetType: 'settings', details: { ...validated, ...operation, lotteryTime, lotteryTimeOverrides: overrides, effectiveFrom, roomPreferenceEnabled, saveRecurring, saveDated, operationWarnings,
+      await audit(me, 'settings.schedule', { targetType: 'settings', details: { ...validated, ...operation, lotteryTime, lotteryTimeOverrides: overrides, effectiveFrom, roomPreferenceEnabled, saveRecurring, saveDated, operationWarnings, mirrored,
         replacedDayOverrides: legacyDayOverrides.map((item) => item.date), replacedLotteryOverrides: legacyLotteryOverrides.map((item) => item.date) } })
     } catch (error) {
       console.error('設定保存後の監査ログ記録に失敗しました', error)
     }
-    return res.status(200).json({ applied: saveRecurring && effectiveFrom > todayJST() ? 'scheduled' : 'immediate', effectiveFrom, cronWarning, operationWarnings, affectedOperations })
+    return res.status(200).json({ applied: saveRecurring && effectiveFrom > todayJST() ? 'scheduled' : 'immediate', effectiveFrom, cronWarning, operationWarnings, affectedOperations, mirrored })
   }
 
   return res.status(405).json({ error: 'Method Not Allowed' })
@@ -2517,105 +2531,7 @@ async function handleKobuReservationById(req: VercelRequest, res: VercelResponse
 
 // ─── 工部室 設定の取得・更新 ───────────────────────────
 async function handleKobuSettings(req: VercelRequest, res: VercelResponse) {
-  let me: AuditActor
-  try {
-    me = await verifyAdmin(req.headers.authorization)
-  } catch (err: any) {
-    const status = err.message === 'Forbidden' ? 403 : 401
-    return res.status(status).json({ error: err.message })
-  }
-
-  const DEFAULTS = {
-    availableDays:  [0, 1, 2, 3, 4, 5, 6] as number[],
-    extraDates:     [] as string[],
-    excludedDates:  [] as string[],
-    timeSlots:      [{ label: '8:00~20:00', value: '08:00-20:00' }] as TimeSlot[],
-    perDaySchedule: { enabled: false, byWeekday: {} as Record<string, TimeSlot[]>, byDate: {} as Record<string, TimeSlot[]> },
-  }
-
-  if (req.method === 'GET') {
-    const today = todayJST()
-    const [doc, scheduledChanges] = await Promise.all([
-      db.collection('settings').doc('kobu').get(),
-      listPendingFacilitySettingsChanges(db, 'kobu', today),
-    ])
-    const data = doc.exists ? doc.data()! : {}
-
-    // 旧形式（openTime/closeTime）から新形式（timeSlots）へ自動移行
-    let timeSlots = data.timeSlots as TimeSlot[] | undefined
-    if (!timeSlots && (data.openTime || data.closeTime)) {
-      const open  = data.openTime  ?? '08:00'
-      const close = data.closeTime ?? '20:00'
-      timeSlots = [{ label: `${open}〜${close}`, value: `${open}-${close}` }]
-    }
-
-    const activeSettings = await resolveFacilitySettingsForDate(db, 'kobu', today, {
-      availableDays:   data.availableDays  ?? DEFAULTS.availableDays,
-      extraDates:      data.extraDates     ?? DEFAULTS.extraDates,
-      excludedDates:   data.excludedDates  ?? DEFAULTS.excludedDates,
-      timeSlots:       (timeSlots ?? DEFAULTS.timeSlots).filter((s: any) => !s.deleted),
-      perDaySchedule:  data.perDaySchedule ?? DEFAULTS.perDaySchedule,
-    })
-
-    return res.status(200).json({
-      availableDays:   activeSettings.availableDays,
-      extraDates:      activeSettings.extraDates,
-      excludedDates:   activeSettings.excludedDates,
-      timeSlots:       activeSettings.timeSlots,
-      perDaySchedule:  activeSettings.perDaySchedule,
-      timePresets:     data.timePresets    ?? [],
-      scheduledChanges,
-    })
-  }
-
-  if (req.method === 'PUT') {
-    const { availableDays, extraDates, excludedDates, timeSlots, perDaySchedule, effectiveFrom } = (req.body ?? {}) as {
-      availableDays?: number[]; extraDates?: string[]; excludedDates?: string[];
-      timeSlots?: TimeSlot[]; perDaySchedule?: PerDaySchedule; effectiveFrom?: string
-    }
-
-    if (!Array.isArray(availableDays) || !availableDays.every((d) => Number.isInteger(d) && d >= 0 && d <= 6)) {
-      return res.status(400).json({ error: '利用可能曜日が不正です' })
-    }
-    if (!Array.isArray(extraDates) || !Array.isArray(excludedDates)) {
-      return res.status(400).json({ error: '日付リストが不正です' })
-    }
-    if (!Array.isArray(timeSlots) || timeSlots.length === 0) {
-      return res.status(400).json({ error: '営業時間枠を1つ以上指定してください' })
-    }
-    if (!effectiveFrom || !isValidDate(effectiveFrom)) {
-      return res.status(400).json({ error: '適用日を指定してください' })
-    }
-    if (effectiveFrom < todayJST()) {
-      return res.status(400).json({ error: '適用日は今日以降を指定してください' })
-    }
-
-    await db.collection('settings').doc('kobu').collection('versions').doc(effectiveFrom).set({
-      availableDays,
-      extraDates:     extraDates    ?? [],
-      excludedDates:  excludedDates ?? [],
-      timeSlots,
-      perDaySchedule: perDaySchedule ?? DEFAULTS.perDaySchedule,
-      effectiveFrom,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedBy: me.userId,
-    })
-
-    await audit(me, 'kobu_settings.schedule', {
-      targetType: 'settings', targetId: 'kobu',
-      details: {
-        effectiveFrom,
-        availableDays,
-        timeSlotsCount:     timeSlots.length,
-        extraDatesCount:    (extraDates    ?? []).length,
-        excludedDatesCount: (excludedDates ?? []).length,
-        perDayEnabled:      perDaySchedule?.enabled ?? false,
-      },
-    })
-    return res.status(200).json({ applied: 'scheduled', effectiveFrom })
-  }
-
-  return res.status(405).json({ error: 'Method Not Allowed' })
+  return handleFacilitySettings(req, res, 'kobu')
 }
 
 // ─── 農部室 予約一覧 ──────────────────────────────────
@@ -2773,14 +2689,19 @@ async function handleNobuRoomSeikyoBlocks(req: VercelRequest, res: VercelRespons
       date.setUTCDate(date.getUTCDate() + index)
       return date.toISOString().slice(0, 10)
     })
-    const [baseRoom, roomVersions, seikyoByDate] = await Promise.all([
-      getFacilityBaseSettings('nobu-room'),
+    const [roomDoc, roomVersions, seikyoByDate] = await Promise.all([
+      db.collection('settings').doc('nobu-room').get(),
       listFacilitySettingsVersions(db, 'nobu-room', { maxEffectiveFrom: dates[dates.length - 1] }),
       resolveReservationSettingsForDates(db, dates),
     ])
+    const roomData = roomDoc.data() ?? {}
+    const baseRoom = facilityBaseSettings(roomData)
+    const newestRoomVersions = [...roomVersions].reverse()
     const rows = dates.map((date) => {
       const seikyo = seikyoByDate[date]
-      const room = [...roomVersions].reverse().find((version) => version.effectiveFrom <= date) ?? baseRoom
+      const room = withImmediateDatedSettings(
+        newestRoomVersions.find((version) => version.effectiveFrom <= date) ?? baseRoom, roomData,
+      )
       const seikyoSlots = isDateAvailableBySettings(date, seikyo) ? pickTimeSlotsForDate(date, seikyo) : []
       const roomSlots = isDateAvailableBySettings(date, room) ? pickTimeSlotsForDate(date, room) : []
       const blockedSlots = roomSlots.flatMap((roomSlot) => seikyoSlots.flatMap((seikyoSlot) => {
@@ -2808,104 +2729,142 @@ async function handleNobuRoomSeikyoBlocks(req: VercelRequest, res: VercelRespons
 }
 
 async function handleNobuRoomSettings(req: VercelRequest, res: VercelResponse) {
+  return handleFacilitySettings(req, res, 'nobu-room')
+}
+
+async function handleFacilitySettings(req: VercelRequest, res: VercelResponse, facility: 'kobu' | 'nobu-room') {
   let me: AuditActor
   try {
     me = await verifyAdmin(req.headers.authorization)
   } catch (err: any) {
-    const status = err.message === 'Forbidden' ? 403 : 401
-    return res.status(status).json({ error: err.message })
+    return res.status(err.message === 'Forbidden' ? 403 : 401).json({ error: err.message })
   }
 
-  const NR_DEFAULTS = {
-    availableDays:  [0, 1, 2, 3, 4, 5, 6] as number[],
-    extraDates:     [] as string[],
-    excludedDates:  [] as string[],
-    timeSlots:      [{ label: '8:00~20:00', value: '08:00-20:00' }] as TimeSlot[],
-    perDaySchedule: { enabled: false, byWeekday: {} as Record<string, TimeSlot[]>, byDate: {} as Record<string, TimeSlot[]> },
-  }
-
+  const today = todayJST()
+  const ref = db.collection('settings').doc(facility)
+  const versionsRef = ref.collection('versions')
   if (req.method === 'GET') {
-    const today = todayJST()
-    const [doc, scheduledChanges] = await Promise.all([
-      db.collection('settings').doc('nobu-room').get(),
-      listPendingFacilitySettingsChanges(db, 'nobu-room', today),
-    ])
-    const data = doc.exists ? doc.data()! : {}
-
-    let timeSlots = data.timeSlots as TimeSlot[] | undefined
-    if (!timeSlots && (data.openTime || data.closeTime)) {
-      const open  = data.openTime  ?? '08:00'
-      const close = data.closeTime ?? '20:00'
-      timeSlots = [{ label: `${open}〜${close}`, value: `${open}-${close}` }]
-    }
-
-    const activeSettings = await resolveFacilitySettingsForDate(db, 'nobu-room', today, {
-      availableDays:   data.availableDays  ?? NR_DEFAULTS.availableDays,
-      extraDates:      data.extraDates     ?? NR_DEFAULTS.extraDates,
-      excludedDates:   data.excludedDates  ?? NR_DEFAULTS.excludedDates,
-      timeSlots:       (timeSlots ?? NR_DEFAULTS.timeSlots).filter((s: any) => !s.deleted),
-      perDaySchedule:  data.perDaySchedule ?? NR_DEFAULTS.perDaySchedule,
-    })
+    const [doc, versions] = await Promise.all([ref.get(), listFacilitySettingsVersions(db, facility)])
+    const data = doc.data() ?? {}
+    const base = facilityBaseSettings(data)
+    const effective = versions.filter((version) => version.effectiveFrom <= today)
+    const active = effective[effective.length - 1] ?? base
+    const immediateDatedSettings = readImmediateDatedSettings(data) ?? facilityDatedSettings(base, versions)
+    const { availableDays, extraDates, excludedDates, timeSlots, perDaySchedule } =
+      withImmediateDatedSettings(active, { immediateDatedSettings })
 
     return res.status(200).json({
-      availableDays:   activeSettings.availableDays,
-      extraDates:      activeSettings.extraDates,
-      excludedDates:   activeSettings.excludedDates,
-      timeSlots:       activeSettings.timeSlots,
-      perDaySchedule:  activeSettings.perDaySchedule,
-      timePresets:     data.timePresets    ?? [],
-      scheduledChanges,
+      availableDays, extraDates, excludedDates, timeSlots, perDaySchedule,
+      timePresets: data.timePresets ?? [],
+      scheduledChanges: versions.filter((version) => version.effectiveFrom > today),
     })
   }
 
-  if (req.method === 'PUT') {
-    const { availableDays, extraDates, excludedDates, timeSlots, perDaySchedule, effectiveFrom } = (req.body ?? {}) as {
-      availableDays?: number[]; extraDates?: string[]; excludedDates?: string[];
-      timeSlots?: TimeSlot[]; perDaySchedule?: PerDaySchedule; effectiveFrom?: string
-    }
+  if (req.method !== 'PUT') return res.status(405).json({ error: 'Method Not Allowed' })
 
+  const { availableDays, extraDates, excludedDates, timeSlots, perDaySchedule, effectiveFrom,
+    previousEffectiveFrom, saveRecurring = true, saveDated = true, mirrorDateChanges } = req.body ?? {}
+  if (typeof saveRecurring !== 'boolean' || typeof saveDated !== 'boolean' || (!saveRecurring && !saveDated)) {
+    return res.status(400).json({ error: '保存する設定を指定してください' })
+  }
+  if (saveDated && (!Array.isArray(extraDates) || !extraDates.every(isValidDate) ||
+      !Array.isArray(excludedDates) || !excludedDates.every(isValidDate) ||
+      extraDates.some((date: string) => excludedDates.includes(date)))) {
+    return res.status(400).json({ error: '追加日・除外日の指定が不正です' })
+  }
+  const byDate = perDaySchedule?.byDate ?? {}
+  if (saveDated && (typeof byDate !== 'object' || Array.isArray(byDate) ||
+      Object.entries(byDate).some(([date, slots]) => !isValidDate(date) || !Array.isArray(slots) || slots.length === 0))) {
+    return res.status(400).json({ error: '特定日ルールが不正です' })
+  }
+
+  if (saveRecurring) {
     if (!Array.isArray(availableDays) || !availableDays.every((d) => Number.isInteger(d) && d >= 0 && d <= 6)) {
       return res.status(400).json({ error: '利用可能曜日が不正です' })
-    }
-    if (!Array.isArray(extraDates) || !Array.isArray(excludedDates)) {
-      return res.status(400).json({ error: '日付リストが不正です' })
     }
     if (!Array.isArray(timeSlots) || timeSlots.length === 0) {
       return res.status(400).json({ error: '営業時間枠を1つ以上指定してください' })
     }
-    if (!effectiveFrom || !isValidDate(effectiveFrom)) {
-      return res.status(400).json({ error: '適用日を指定してください' })
-    }
-    if (effectiveFrom < todayJST()) {
+    if (!isValidDate(effectiveFrom) || effectiveFrom < today) {
       return res.status(400).json({ error: '適用日は今日以降を指定してください' })
     }
-
-    await db.collection('settings').doc('nobu-room').collection('versions').doc(effectiveFrom).set({
-      availableDays,
-      extraDates:     extraDates    ?? [],
-      excludedDates:  excludedDates ?? [],
-      timeSlots,
-      perDaySchedule: perDaySchedule ?? NR_DEFAULTS.perDaySchedule,
-      effectiveFrom,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedBy: me.userId,
-    })
-
-    await audit(me, 'nobu_room_settings.schedule', {
-      targetType: 'settings', targetId: 'nobu-room',
-      details: {
-        effectiveFrom,
-        availableDays,
-        timeSlotsCount:     timeSlots.length,
-        extraDatesCount:    (extraDates    ?? []).length,
-        excludedDatesCount: (excludedDates ?? []).length,
-        perDayEnabled:      perDaySchedule?.enabled ?? false,
-      },
-    })
-    return res.status(200).json({ applied: 'scheduled', effectiveFrom })
+    if (previousEffectiveFrom != null && (!isValidDate(previousEffectiveFrom) || previousEffectiveFrom <= today)) {
+      return res.status(409).json({ error: '適用済みの変更は移動できません。設定を再読み込みしてください' })
+    }
   }
 
-  return res.status(405).json({ error: 'Method Not Allowed' })
+  const saved = await db.runTransaction(async (tx) => {
+    const mirror = facility === 'nobu-room' && saveDated && mirrorDateChanges === true
+      ? await prepareFacilityDateMirror(db, tx, facility, today, { extraDates, excludedDates })
+      : null
+    if (mirror?.blockedDates.length) {
+      return { error: `農部生協の特定日時間枠があるため、反映できません（${mirror.blockedDates.join('、')}）` }
+    }
+    let immediateDatedSettings = saveDated ? { extraDates, excludedDates, byDate } : null
+    if (!saveDated && saveRecurring) {
+      const baseData = (await tx.get(ref)).data() ?? {}
+      if (!readImmediateDatedSettings(baseData)) {
+        const versions = await tx.get(versionsRef.orderBy('effectiveFrom'))
+        immediateDatedSettings = facilityDatedSettings(facilityBaseSettings(baseData),
+          versions.docs.map((doc) => ({ ...facilityBaseSettings(doc.data()), effectiveFrom: doc.data().effectiveFrom })))
+      }
+    }
+    if (saveRecurring) {
+      const nextRef = versionsRef.doc(effectiveFrom)
+      const previousRef = previousEffectiveFrom ? versionsRef.doc(previousEffectiveFrom) : null
+      const next = await tx.get(nextRef)
+      const previous = previousRef && previousEffectiveFrom !== effectiveFrom ? await tx.get(previousRef) : next
+      const moving = previousRef && previousEffectiveFrom !== effectiveFrom
+      if ((previousRef && !previous.exists) ||
+          ((moving || effectiveFrom > today) && previousEffectiveFrom !== effectiveFrom && next.exists)) return null
+
+      const byWeekday = perDaySchedule?.byWeekday ?? {}
+      tx.set(nextRef, {
+        availableDays, timeSlots, effectiveFrom,
+        perDaySchedule: {
+          enabled: Boolean(perDaySchedule?.enabled),
+          byWeekday,
+          byDate: {},
+        },
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedBy: me.userId,
+      })
+      if (previousRef && moving) tx.delete(previousRef)
+    }
+    if (immediateDatedSettings) {
+      tx.set(ref, { immediateDatedSettings }, { mergeFields: ['immediateDatedSettings'] })
+    }
+    if (mirror) {
+      tx.set(mirror.ref, { immediateDatedSettings: mirror.immediateDatedSettings },
+        { mergeFields: ['immediateDatedSettings'] })
+      markSchedulerDirty(db, tx)
+    }
+    return { mirrored: Boolean(mirror) }
+  })
+  if (!saved) {
+    return res.status(409).json({ error: '適用予定が変更されたか、移動先に設定があります。設定を再読み込みしてください' })
+  }
+  if ('error' in saved) return res.status(409).json({ error: saved.error })
+
+  let cronWarning: string | undefined
+  if (saved.mirrored) {
+    try {
+      if (schedulerEnabled()) await refreshScheduler(db)
+    } catch (error) {
+      console.error('農部生協の日付反映後のスケジュール更新に失敗しました', error)
+      cronWarning = '日付設定は保存されましたが、農部生協の抽選スケジュールを更新できませんでした。'
+    }
+  }
+
+  await audit(me, `${facility.replace('-', '_')}_settings.schedule`, {
+    targetType: 'settings', targetId: facility,
+    details: {
+      mirrored: saved.mirrored,
+      ...(saveRecurring ? { effectiveFrom, availableDays, timeSlotsCount: timeSlots.length } : {}),
+      ...(saveDated ? { extraDatesCount: extraDates.length, excludedDatesCount: excludedDates.length } : {}),
+    },
+  })
+  return res.status(200).json({ applied: true, ...(saveRecurring ? { effectiveFrom } : {}), ...saved, cronWarning })
 }
 
 // ─── 工部室・農部室 スケジュール変更キャンセル ────────────
@@ -2922,6 +2881,7 @@ async function handleFacilitySettingsScheduled(req: VercelRequest, res: VercelRe
   const date = req.query.date as string | undefined
   if (!date || !isValidDate(date)) return res.status(400).json({ error: '日付を指定してください' })
 
+  if (date <= todayJST()) return res.status(409).json({ error: '適用済みの変更は取り消せません' })
   await db.collection('settings').doc(settingDocId).collection('versions').doc(date).delete()
   await audit(me, `${settingDocId.replace('-', '_')}_settings.scheduled.cancel`, {
     targetType: 'settings', targetId: settingDocId,

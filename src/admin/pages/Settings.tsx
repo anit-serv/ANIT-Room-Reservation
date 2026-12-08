@@ -5,6 +5,7 @@ import { adminFetch } from '../auth'
 import { getPageCache, setPageCache } from '../pageCache'
 import TimeSlotsEditor, { findConflicts, toMinutes, type TimeSlot, type TimeSlotPreset } from '../components/TimeSlotsEditor'
 import DateListEditor from '../components/DateListEditor'
+import FacilityDateMirrorOption, { hasDateListChanges } from '../components/FacilityDateMirrorOption'
 import PerDayScheduleEditor, { findAllConflicts, type PerDaySchedule } from '../components/PerDayScheduleEditor'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import DatePicker from '../../components/DatePicker'
@@ -105,7 +106,9 @@ export default function Settings() {
   const [hamoaniStartDate, setHamoaniStartDate] = useState<string>(cached?.hamoaniStartDate ?? '')
   const [hamoaniEndDate,   setHamoaniEndDate]   = useState<string>(cached?.hamoaniEndDate ?? '')
   const [roomModeVersions, setRoomModeVersions] = useState<RoomModeVersion[]>(cached?.roomModeVersions ?? [])
-  const [roomModeEnabled, setRoomModeEnabled] = useState(() => roomModeAtDate(minEffectiveDate(), cached?.roomModeVersions ?? []))
+  const [roomModeDraft, setRoomModeDraft] = useState<boolean | null>(null)
+  const savedRoomModeForDate = roomModeAtDate(effectiveFrom, roomModeVersions)
+  const roomModeEnabled = roomModeDraft ?? savedRoomModeForDate
   const [affectedOperations, setAffectedOperations] = useState<OperationImpact[]>([])
   const [operationWarnings, setOperationWarnings] = useState<PlanWarning[]>([])
   const [savedOperationWarnings, setSavedOperationWarnings] = useState<PlanWarning[]>([])
@@ -119,7 +122,7 @@ export default function Settings() {
   const [deletingOverride, setDeletingOverride] = useState<string | null>(null)
   const { showToast } = useToast()
 
-  useEffect(() => { load(true); loadPresets(); loadLegacyOverrides() }, [])
+  useEffect(() => { load(); loadPresets(); loadLegacyOverrides() }, [])
 
   async function loadLegacyOverrides() {
     try {
@@ -214,7 +217,7 @@ export default function Settings() {
     setSavedNotification({ mode: data.notificationMode ?? roomConfig.notificationMode ?? 'post', fallback: data.fallbackPost ?? roomConfig.fallbackPost === true })
     setCurrent(data)
     setRoomModeVersions(data.roomModeVersions ?? [])
-    if (resetRoomMode) setRoomModeEnabled(roomModeAtDate(effectiveFrom, data.roomModeVersions ?? []))
+    if (resetRoomMode) setRoomModeDraft(null)
     setPageCache<SettingsResponse>(SETTINGS_CACHE_KEY, data)
     setLotteryTime(data.defaultLotteryTime ?? data.lotteryTime ?? '21:00')
     setLotteryTimeOverrides(data.lotteryTimeOverrides ?? { byWeekday: {}, byDate: {} })
@@ -239,7 +242,7 @@ export default function Settings() {
     setNotificationMode(change.notificationMode ?? current?.notificationMode ?? savedNotification?.mode ?? 'post')
     setFallbackPost(change.fallbackPost ?? current?.fallbackPost ?? savedNotification?.fallback ?? false)
     setEffectiveFrom(change.effectiveFrom)
-    setRoomModeEnabled(roomModeAtDate(change.effectiveFrom, roomModeVersions))
+    setRoomModeDraft(null)
     setEditingScheduled(true)
     setEditingScheduledDate(change.effectiveFrom)
     setMessage(null)
@@ -256,7 +259,7 @@ export default function Settings() {
     setNotificationMode(current.notificationMode ?? savedNotification?.mode ?? 'post')
     setFallbackPost(current.fallbackPost ?? savedNotification?.fallback ?? false)
     setEffectiveFrom(minEffectiveDate())
-    setRoomModeEnabled(roomModeAtDate(minEffectiveDate(), roomModeVersions))
+    setRoomModeDraft(null)
     setEditingScheduled(false)
     setEditingScheduledDate(null)
   }
@@ -307,7 +310,7 @@ export default function Settings() {
         ? baseline.lotteryTime ?? current.defaultLotteryTime ?? current.lotteryTime ?? '21:00'
         : current.defaultLotteryTime ?? current.lotteryTime ?? '21:00'),
       JSON.stringify(lotteryTimeOverrides) !== JSON.stringify(baseline.lotteryTimeOverrides ?? { byWeekday: {}, byDate: {} }),
-      roomModeEnabled !== roomModeAtDate(effectiveFrom, roomModeVersions),
+      roomModeEnabled !== savedRoomModeForDate,
       editingScheduled && effectiveFrom !== editingScheduledDate,
     ].filter(Boolean).length
     const extraChanged = sortedStr(extraDates) !== sortedStr(baseline.extraDates ?? [])
@@ -329,7 +332,7 @@ export default function Settings() {
       JSON.stringify(perDaySchedule.byDate[date] ?? null) !== JSON.stringify(previousDates[date] ?? null),
     ).sort()
     return { recurringChangeCount, datedChangeCount, changedDatedDates }
-  }, [current, scheduledChanges, editingScheduled, editingScheduledDate, availableDays, timeSlots, extraDates, excludedDates, perDaySchedule, lotteryTime, lotteryTimeOverrides, roomModeEnabled, effectiveFrom, roomModeVersions])
+  }, [current, scheduledChanges, editingScheduled, editingScheduledDate, availableDays, timeSlots, extraDates, excludedDates, perDaySchedule, lotteryTime, lotteryTimeOverrides, roomModeEnabled, effectiveFrom, savedRoomModeForDate])
 
   const recurringDirty = recurringChangeCount > 0 || operationDirty || notificationDirty
   const datedDirty = datedChangeCount > 0
@@ -387,12 +390,16 @@ export default function Settings() {
     return { availableDays, timeSlots, extraDates, excludedDates, perDaySchedule, effectiveFrom: finalEffective,
       lotteryTime, lotteryMode, notifyMode, notifyTime, notificationMode, fallbackPost,
       applyRecurring: recurringDirty, applyDated: datedDirty,
+      mirrorDateChanges: hasDateChanges && mirrorDateChanges,
       lotteryTimeOverrides: { byWeekday: lotteryTimeOverrides.byWeekday,
         byDate: Object.fromEntries(Object.entries(lotteryTimeOverrides.byDate).filter(([date]) => date >= finalEffective)),
         notifyByWeekday: lotteryTimeOverrides.notifyByWeekday ?? {},
         notifyByDate: Object.fromEntries(Object.entries(lotteryTimeOverrides.notifyByDate ?? {}).filter(([date]) => date >= finalEffective)) },
       roomPreferenceEnabled: roomModeEnabled }
   }
+
+  const [mirrorDateChanges, setMirrorDateChanges] = useState(false)
+  const hasDateChanges = hasDateListChanges(current, { extraDates, excludedDates })
 
   async function goToConfirm() {
     if (!isDirty) return
@@ -454,6 +461,7 @@ export default function Settings() {
         setOperationWarnings(result.operationWarnings ?? [])
         setAffectedOperations(result.affectedOperations ?? [])
       } else { setOperationWarnings([]); setAffectedOperations([]) }
+      setMirrorDateChanges(false)
       setStep('confirming')
     } catch (error: any) { setMessage({ type: 'error', text: error.message }) }
     finally { setCheckingPlan(false) }
@@ -495,7 +503,7 @@ export default function Settings() {
         const result = await res.json()
         if (!res.ok) throw new Error(result.error ?? '保存に失敗しました')
         retainedWarnings = result.operationWarnings ?? []
-        showToast(recurringDirty && datedDirty
+        showToast(result.mirrored ? '農部生協と農部室の日付設定を保存しました' : recurringDirty && datedDirty
           ? `設定を保存しました（日付設定は即時反映、その他は${result.effectiveFrom}から適用）`
           : recurringDirty ? `設定を保存しました（${result.effectiveFrom}から適用）` : '日付設定を保存しました（即時反映）')
         if (result.cronWarning) setMessage({ type: 'error', text: result.cronWarning })
@@ -505,7 +513,7 @@ export default function Settings() {
       setEditingScheduled(false)
       setEditingScheduledDate(null)
       setStep('editing')
-      await Promise.all([load(), loadLegacyOverrides()])
+      await Promise.all([load(true), loadLegacyOverrides()])
       setSavedOperationWarnings(retainedWarnings)
     } catch (err: any) {
       setMessage({ type: 'error', text: applied.length
@@ -591,6 +599,11 @@ export default function Settings() {
       </div>}
 
       {message && <div className="banner-error">{message.text}</div>}
+
+      {hasDateChanges && (
+        <FacilityDateMirrorOption target="農部室" checked={mirrorDateChanges}
+          onChange={setMirrorDateChanges} disabled={saving} />
+      )}
 
       <div className="flex gap-3">
         <button className="btn-outline flex-1 max-w-[180px]" onClick={() => setStep('editing')} disabled={saving}>
@@ -795,7 +808,7 @@ export default function Settings() {
       </div>
 
       <OperationWarnings warnings={savedOperationWarnings} />
-      <RoomPreferenceSettings enabled={roomModeEnabled} onEnabledChange={setRoomModeEnabled}
+      <RoomPreferenceSettings enabled={roomModeEnabled} onEnabledChange={setRoomModeDraft}
         mode={notificationMode} onModeChange={setNotificationMode}
         commentConfigured={commentConfigured} />
 
@@ -957,10 +970,7 @@ export default function Settings() {
       <div className="admin-card">
         <h2 className="text-base font-bold mb-3">適用日</h2>
         <p className="text-[0.85rem] text-ink-sub mb-3">登録可能曜日、時間枠、曜日ルールなどの適用日です。追加日・除外日・特定日ルールは保存時に即時反映します。<strong>{minDate}</strong> 以降の日付を指定してください。</p>
-        <DatePicker value={effectiveFrom} onChange={(date) => {
-          setEffectiveFrom(date)
-          setRoomModeEnabled(roomModeAtDate(date, roomModeVersions))
-        }} min={minDate} />
+        <DatePicker value={effectiveFrom} onChange={setEffectiveFrom} min={minDate} />
         {recurringDirty && affectedDates.length > 0 && <div className="banner-warn mt-3" role="alert">
           <strong>予約可能期間内の設定が変わります。</strong>
           {' '}現在または変更後に予約可能な日付: {affectedDates.join('、')}。既存予約は自動では変更されません。

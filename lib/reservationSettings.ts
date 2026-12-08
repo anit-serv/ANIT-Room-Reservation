@@ -78,20 +78,20 @@ export const BASE_EFFECTIVE_FROM = '0000-00-00'
 const EMPTY_SCHEDULE: PerDaySchedule = { enabled: false, byWeekday: {}, byDate: {} }
 const EMPTY_LOTTERY_OVERRIDES: LotteryTimeOverrides = { byWeekday: {}, byDate: {} }
 
-type ImmediateDatedSettings = {
+export type ImmediateDatedSettings = {
   extraDates: string[]
   excludedDates: string[]
   byDate: Record<string, TimeSlot[]>
 }
 
-function readImmediateDatedSettings(data: any): ImmediateDatedSettings | null {
+export function readImmediateDatedSettings(data: any): ImmediateDatedSettings | null {
   const value = data?.immediateDatedSettings
   if (!value || !Array.isArray(value.extraDates) || !Array.isArray(value.excludedDates) ||
       !value.byDate || typeof value.byDate !== 'object') return null
   return { extraDates: value.extraDates, excludedDates: value.excludedDates, byDate: value.byDate }
 }
 
-function withImmediateDatedSettings<T extends ReservationSettingsCore>(settings: T, data: any): T {
+export function withImmediateDatedSettings<T extends ReservationSettingsCore>(settings: T, data: any): T {
   const immediate = readImmediateDatedSettings(data)
   if (!immediate) return settings
   return {
@@ -499,12 +499,37 @@ export async function resolveFacilitySettingsForDate(
   settingDocId: string,
   date: string,
   defaults: ReservationSettingsCore,
+  baseData?: FirebaseFirestore.DocumentData,
 ): Promise<ReservationSettingsVersion> {
   // 工部室・農部室には dayOverride（緊急対応）を設ける予定がないため取得しない。
   // 農部生協用の resolveReservationSettingsForDate とは意図的に異なる。
-  const versions = await listFacilitySettingsVersions(db, settingDocId, { maxEffectiveFrom: date })
+  const [versions, data] = await Promise.all([
+    listFacilitySettingsVersions(db, settingDocId, { maxEffectiveFrom: date }),
+    baseData ?? db.collection('settings').doc(settingDocId).get().then((doc) => doc.data()),
+  ])
   const latest = versions[versions.length - 1]
-  return latest ?? { ...defaults, effectiveFrom: BASE_EFFECTIVE_FROM, lotteryTimeOverrides: EMPTY_LOTTERY_OVERRIDES }
+  return withImmediateDatedSettings(latest ?? { ...defaults, effectiveFrom: BASE_EFFECTIVE_FROM, lotteryTimeOverrides: EMPTY_LOTTERY_OVERRIDES }, data)
+}
+
+export function facilityDatedSettings(
+  base: ReservationSettingsCore,
+  versions: (ReservationSettingsCore & { effectiveFrom: string })[],
+): ImmediateDatedSettings {
+  const dated: ImmediateDatedSettings = { extraDates: [], excludedDates: [], byDate: {} }
+  const settings = [{ ...base, effectiveFrom: BASE_EFFECTIVE_FROM }, ...versions]
+  // Preserve legacy date-specific rules from the version effective on each reservation date.
+  settings.forEach((version, index) => {
+    const end = settings[index + 1]?.effectiveFrom
+    const applies = (date: string) => date >= version.effectiveFrom && (!end || date < end)
+    dated.extraDates.push(...version.extraDates.filter(applies))
+    dated.excludedDates.push(...version.excludedDates.filter(applies))
+    if (version.perDaySchedule.enabled) {
+      for (const [date, slots] of Object.entries(version.perDaySchedule.byDate ?? {})) {
+        if (applies(date)) dated.byDate[date] = slots
+      }
+    }
+  })
+  return dated
 }
 
 export async function resolveReservationSettingsForDates(

@@ -1,6 +1,6 @@
 import { VercelRequest, VercelResponse } from '@vercel/node'
 import * as admin from 'firebase-admin'
-import { isDateAvailableBySettings, pickNobuRoomTimeSlotsForDate, pickTimeSlotsForDate, resolveFacilitySettingsForDate, todayJST } from '../lib/reservationSettings'
+import { addDaysJST, isDateAvailableBySettings, listPendingFacilitySettingsChanges, pickNobuRoomTimeSlotsForDate, pickTimeSlotsForDate, readImmediateDatedSettings, resolveFacilitySettingsForDate, todayJST, withImmediateDatedSettings } from '../lib/reservationSettings'
 import 'dotenv/config'
 
 const privateKey = process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n')
@@ -58,7 +58,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       perDaySchedule: baseData.perDaySchedule ?? DEFAULTS.perDaySchedule,
     }
 
-    const resolved = await resolveFacilitySettingsForDate(db, docId, date, baseDefaults)
+    const [resolved, futureVersions] = await Promise.all([
+      resolveFacilitySettingsForDate(db, docId, date, baseDefaults, baseData),
+      f === 'kobu' && !req.query.date ? listPendingFacilitySettingsChanges(db, docId, addDaysJST(1)) : [],
+    ])
+    const hasImmediateDateRules = Boolean(readImmediateDatedSettings(baseData))
     const dateSlots = f === 'nobu-room' && req.query.date
       ? await pickNobuRoomTimeSlotsForDate(db, date,
         isDateAvailableBySettings(date, resolved) ? pickTimeSlotsForDate(date, resolved) : [])
@@ -70,6 +74,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       excludedDates:  resolved.excludedDates,
       timeSlots:      dateSlots ?? resolved.timeSlots.filter((s: any) => !s.deleted),
       perDaySchedule: resolved.perDaySchedule,
+      hasImmediateDateRules,
+      ...(f === 'kobu' && !req.query.date ? {
+        scheduledChanges: futureVersions.map((version) => {
+          const { effectiveFrom, availableDays, extraDates, excludedDates, timeSlots, perDaySchedule } =
+            withImmediateDatedSettings(version, baseData)
+          return { effectiveFrom, availableDays, extraDates, excludedDates, timeSlots, perDaySchedule, hasImmediateDateRules }
+        }),
+      } : {}),
       timePresets:    baseData.timePresets ?? [],
     })
   } catch (err: any) {

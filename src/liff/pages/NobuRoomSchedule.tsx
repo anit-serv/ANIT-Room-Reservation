@@ -658,7 +658,9 @@ export default function NobuRoomSchedule({ profile, initialEdit, initialFocus, o
   }
 
   // ─── 表示範囲の計算 ───────────────────────────────────
-  const { open: openMin, close: closeMin } = slotsRange(settings?.timeSlots ?? [])
+  const displayedSlots = [weekStart, outgoingWeek].flatMap((start) =>
+    start ? Object.values(availableSlotsByWeek[start] ?? {}).flat() : [])
+  const { open: openMin, close: closeMin } = slotsRange(displayedSlots.length ? displayedSlots : settings?.timeSlots ?? [])
   const dispStart = openMin  - 60  // 1時間前
   const dispEnd   = closeMin + 60  // 1時間後
   const totalDisp = dispEnd - dispStart
