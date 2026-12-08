@@ -12,6 +12,8 @@ import Users from './pages/Users'
 import Admins from './pages/Admins'
 import Logs from './pages/Logs'
 import BandNotificationStatus from './pages/BandNotificationStatus'
+import RoomSettings from './pages/RoomSettings'
+import { ROOM_SETTINGS_ROUTE } from './roomRoutes'
 
 export default function AdminApp() {
   return (
@@ -25,6 +27,7 @@ export default function AdminApp() {
         <Route path="reservations/kobu" element={<KobuReservations />} />
         <Route path="settings" element={<Navigate to="/admin/settings/nobu" replace />} />
         <Route path="settings/nobu" element={<SeikyoSettings />} />
+        <Route path={`${ROOM_SETTINGS_ROUTE}/*`} element={<RoomSettings />} />
         <Route path="settings/nobu-notifications" element={<BandNotificationStatus />} />
         <Route path="settings/room-preference" element={<Navigate to="/admin/settings/nobu" replace />} />
         <Route path="settings/nobu-emergency" element={<Navigate to="/admin/settings/nobu" replace />} />

@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useNavigate, useOutletContext } from 'react-router-dom'
 import { adminFetch } from '../auth'
 import { getPageCache, setPageCache } from '../pageCache'
 import Skeleton from '../../components/Skeleton'
+import type { AdminMe } from '../AdminLayout'
 
 type Stats = {
   nobu:     { pending: number; confirmed: number; today: number }
   kobu:     { today: number; week: number }
   nobuRoom: { today: number; week: number }
-  users:    { total: number; banned: number }
-  adminCount: number
+  users?:   { total: number; banned: number }
+  adminCount?: number
 }
 
 type UpcomingReservation = {
@@ -35,9 +36,9 @@ type RecentLog = {
 
 type DashboardData = {
   stats: Stats
-  upcoming: UpcomingReservation[]
-  pendingChange: { availableDays: number[]; effectiveFrom: string } | null
-  recentLogs: RecentLog[]
+  upcoming?: UpcomingReservation[]
+  pendingChange?: { availableDays: number[]; effectiveFrom: string } | null
+  recentLogs?: RecentLog[]
 }
 
 const WEEK_DAYS = ['日', '月', '火', '水', '木', '金', '土']
@@ -73,6 +74,12 @@ const ACTION_LABELS: Record<string, string> = {
   'admin.admin.remove': '管理者権限削除',
   'admin.room.add': '部屋取り権限追加',
   'admin.room.remove': '部屋取り権限削除',
+  'admin.nobu-representative.add': '農部サークル代表の追加',
+  'admin.nobu-representative.remove': '農部サークル代表の削除',
+  'admin.nobu-representative.transfer': '農部サークル代表の移譲',
+  'admin.kobu-representative.add': '工部サークル代表の追加',
+  'admin.kobu-representative.remove': '工部サークル代表の削除',
+  'admin.kobu-representative.transfer': '工部サークル代表の移譲',
   'invitation.create': '招待発行',
   'invitation.revoke': '招待取消',
   'preset.create': 'プリセット作成',
@@ -107,32 +114,26 @@ const STATS_GRID3 = 'grid grid-cols-3 gap-3 mb-3 max-md:grid-cols-3'
 const STATS_GRID2 = 'grid grid-cols-2 gap-3 mb-3 max-md:grid-cols-2'
 const SECTION_HEADER = 'flex justify-between items-center px-4 py-3 border-b border-line'
 const DASHBOARD_POLL_MS = 60_000
-const DASHBOARD_CACHE_KEY = 'dashboard'
-type DashboardCache = {
-  me: { displayName: string; isSuperAdmin?: boolean } | null
-  data: DashboardData
-}
-
 export default function Dashboard() {
   const navigate = useNavigate()
-  const cached = getPageCache<DashboardCache>(DASHBOARD_CACHE_KEY)
-  const [me, setMe] = useState<{ displayName: string; isSuperAdmin?: boolean } | null>(cached?.me ?? null)
-  const [data, setData] = useState<DashboardData | null>(cached?.data ?? null)
+  const me = useOutletContext<AdminMe>()
+  const canManage = me.isAdmin
+  const cacheKey = `dashboard:${me.userId}:${canManage}`
+  const [data, setData] = useState<DashboardData | null>(() => getPageCache<DashboardData>(cacheKey) ?? null)
   const [error, setError] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     setError(null)
-    return Promise.all([
-      adminFetch('/api/admin/auth/me').then((r) => r.ok ? r.json() : null),
-      adminFetch('/api/admin/dashboard').then((r) => r.ok ? r.json() : Promise.reject()),
-    ])
-      .then(([meData, dashData]) => {
-        setMe(meData)
-        setData(dashData)
-        setPageCache<DashboardCache>(DASHBOARD_CACHE_KEY, { me: meData, data: dashData })
-      })
-      .catch(() => setError('ダッシュボードの取得に失敗しました'))
-  }, [])
+    try {
+      const response = await adminFetch('/api/admin/dashboard')
+      if (!response.ok) throw new Error()
+      const dashData = await response.json()
+      setData(dashData)
+      setPageCache(cacheKey, dashData)
+    } catch {
+      setError('ダッシュボードの取得に失敗しました')
+    }
+  }, [cacheKey])
 
   useEffect(() => {
     load()
@@ -146,9 +147,9 @@ export default function Dashboard() {
   }, [load])
 
   if (error && !data) return <div className="banner-error">{error}</div>
-  if (!data) return <DashboardSkeleton />
+  if (!data) return <DashboardSkeleton canManage={canManage} />
 
-  const { stats, upcoming, pendingChange, recentLogs } = data
+  const { stats, upcoming = [], pendingChange, recentLogs = [] } = data
   const today = todayDateKey()
 
   return (
@@ -169,7 +170,7 @@ export default function Dashboard() {
       </div>
 
       {/* 農部生協 適用予定通知 */}
-      {pendingChange && (
+      {canManage && pendingChange && (
         <div className="bg-warn-light border border-warn rounded-xl p-5 mb-4 shadow-[var(--shadow-card-sm)]">
           <div className="flex items-center justify-between gap-3 flex-wrap">
             <div>
@@ -189,43 +190,45 @@ export default function Dashboard() {
         </div>
       )}
 
-      <div className={DASHBOARD_GRID}>
+      <div className={canManage ? DASHBOARD_GRID : undefined}>
         <div>
           {/* 農部生協 統計 */}
           <FacilityLabel icon="grass" label="農部生協" />
           <div className={STATS_GRID3}>
-            <StatCard icon="hourglass_empty" iconColor="var(--color-warn)"  label="抽選待ち"  value={stats.nobu.pending}   onClick={() => navigate('/admin/reservations')} />
-            <StatCard icon="check_circle"    iconColor="var(--color-brand)" label="確定済み"  value={stats.nobu.confirmed} onClick={() => navigate('/admin/reservations')} />
-            <StatCard icon="today"           iconColor="var(--color-link)"  label="本日の予約" value={stats.nobu.today}     onClick={() => navigate(`/admin/reservations/nobu?dateFocus=${today}`)} />
+            <StatCard icon="hourglass_empty" iconColor="var(--color-warn)"  label="抽選待ち"  value={stats.nobu.pending}   onClick={canManage ? () => navigate('/admin/reservations') : undefined} />
+            <StatCard icon="check_circle"    iconColor="var(--color-brand)" label="確定済み"  value={stats.nobu.confirmed} onClick={canManage ? () => navigate('/admin/reservations') : undefined} />
+            <StatCard icon="today"           iconColor="var(--color-link)"  label="本日の予約" value={stats.nobu.today}     onClick={canManage ? () => navigate(`/admin/reservations/nobu?dateFocus=${today}`) : undefined} />
           </div>
 
           {/* 工部室・農部室 統計 */}
           <FacilityLabel icon="meeting_room" label="工部室" />
           <div className={STATS_GRID2}>
-            <StatCard icon="today"      iconColor="var(--color-link)"    label="本日の予約" value={stats.kobu.today} onClick={() => navigate(`/admin/reservations/kobu?dateFocus=${today}`)} />
-            <StatCard icon="date_range" iconColor="var(--color-ink-sub)" label="今後7日"   value={stats.kobu.week}  onClick={() => navigate('/admin/reservations/kobu')} />
+            <StatCard icon="today"      iconColor="var(--color-link)"    label="本日の予約" value={stats.kobu.today} onClick={canManage ? () => navigate(`/admin/reservations/kobu?dateFocus=${today}`) : undefined} />
+            <StatCard icon="date_range" iconColor="var(--color-ink-sub)" label="今後7日"   value={stats.kobu.week}  onClick={canManage ? () => navigate('/admin/reservations/kobu') : undefined} />
           </div>
 
           <FacilityLabel icon="door_sliding" label="農部室" />
           <div className={STATS_GRID2}>
-            <StatCard icon="today"      iconColor="var(--color-link)"    label="本日の予約" value={stats.nobuRoom.today} onClick={() => navigate(`/admin/reservations/nobu-room?dateFocus=${today}`)} />
-            <StatCard icon="date_range" iconColor="var(--color-ink-sub)" label="今後7日"   value={stats.nobuRoom.week}  onClick={() => navigate('/admin/reservations/nobu-room')} />
+            <StatCard icon="today"      iconColor="var(--color-link)"    label="本日の予約" value={stats.nobuRoom.today} onClick={canManage ? () => navigate(`/admin/reservations/nobu-room?dateFocus=${today}`) : undefined} />
+            <StatCard icon="date_range" iconColor="var(--color-ink-sub)" label="今後7日"   value={stats.nobuRoom.week}  onClick={canManage ? () => navigate('/admin/reservations/nobu-room') : undefined} />
           </div>
 
+          {canManage && stats.users && <>
           {/* ユーザー管理 */}
           <FacilityLabel icon="group" label="ユーザー管理" />
           <div className={STATS_GRID2 + ' mb-5'}>
             <StatCard icon="group"           iconColor="var(--color-ink-sub)" label="ユーザー"
               value={stats.users.total}
               sub={stats.users.banned > 0 ? `BAN ${stats.users.banned}名` : undefined}
-              onClick={() => navigate('/admin/users')} />
+              onClick={canManage ? () => navigate('/admin/users') : undefined} />
             <StatCard icon="admin_panel_settings" iconColor="var(--color-ink-sub)" label="管理者"
-              value={stats.adminCount}
-              onClick={() => navigate('/admin/admins')} />
+              value={stats.adminCount ?? 0}
+              onClick={canManage ? () => navigate('/admin/admins') : undefined} />
           </div>
+          </>}
         </div>
 
-        <div className="grid gap-4">
+        {canManage && <div className="grid gap-4">
         {/* 直近の予約（全施設） */}
         <DashboardPanel title="直近の予約" icon="event">
           {upcoming.length === 0 ? (
@@ -238,7 +241,7 @@ export default function Dashboard() {
                   : r.facility === 'kobu'
                     ? `/admin/reservations/kobu?focus=${r.id}`
                     : `/admin/reservations/nobu-room?focus=${r.id}`
-                return <UpcomingRow key={`${r.facility}-${r.id}`} reservation={r} onClick={() => navigate(dest)} />
+                return <UpcomingRow key={`${r.facility}-${r.id}`} reservation={r} onClick={canManage ? () => navigate(dest) : undefined} />
               })}
             </div>
           )}
@@ -254,7 +257,7 @@ export default function Dashboard() {
             </div>
           )}
         </DashboardPanel>
-      </div>
+        </div>}
       </div>
     </div>
   )
@@ -277,14 +280,14 @@ function EmptyState({ icon, text }: { icon: string; text: string }) {
   )
 }
 
-function DashboardSkeleton() {
+function DashboardSkeleton({ canManage }: { canManage: boolean }) {
   return (
     <div>
       <div className="flex items-baseline justify-between mb-6">
         <Skeleton width="180px" height="28px" />
         <Skeleton width="150px" height="16px" />
       </div>
-      <div className={DASHBOARD_GRID}>
+      <div className={canManage ? DASHBOARD_GRID : undefined}>
         <div>
           <FacilityLabel icon="grass" label="農部生協" loading />
           <div className={STATS_GRID3}>{[0,1,2].map((i) => <StatCard key={i} icon="" iconColor="" label="" value={0} loading />)}</div>
@@ -292,13 +295,15 @@ function DashboardSkeleton() {
           <div className={STATS_GRID2}>{[0,1].map((i) => <StatCard key={i} icon="" iconColor="" label="" value={0} loading />)}</div>
           <FacilityLabel icon="door_sliding" label="農部室" loading />
           <div className={STATS_GRID2}>{[0,1].map((i) => <StatCard key={i} icon="" iconColor="" label="" value={0} loading />)}</div>
+          {canManage && <>
           <FacilityLabel icon="group" label="ユーザー管理" loading />
           <div className={STATS_GRID2 + ' mb-5'}>{[0,1].map((i) => <StatCard key={i} icon="" iconColor="" label="" value={0} loading />)}</div>
+          </>}
         </div>
-        <div className="grid gap-4">
+        {canManage && <div className="grid gap-4">
           <DashboardPanel title="直近の予約" icon="event" loading><div className="flex flex-col">{[0,1,2,3].map((i) => <UpcomingRow key={i} loading />)}</div></DashboardPanel>
           <DashboardPanel title="最近のアクティビティ" icon="history" action={<span />} loading><div className="flex flex-col">{[0,1,2,3].map((i) => <ActivityRow key={i} loading />)}</div></DashboardPanel>
-        </div>
+        </div>}
       </div>
     </div>
   )

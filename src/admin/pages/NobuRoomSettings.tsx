@@ -1,5 +1,5 @@
 import { useEffect, useState, useMemo, useCallback } from 'react'
-import { useBlocker } from 'react-router-dom'
+import { useBlocker, useOutletContext } from 'react-router-dom'
 import { adminFetch } from '../auth'
 import { getPageCache, setPageCache } from '../pageCache'
 import TimeSlotsEditor, { findConflicts, type TimeSlot, type TimeSlotPreset } from '../components/TimeSlotsEditor'
@@ -12,6 +12,8 @@ import DatePicker from '../../components/DatePicker'
 import { useToast } from '../../contexts/ToastContext'
 import FacilitySettingsChanges, { countFacilitySettingsChanges } from '../components/FacilitySettingsChanges'
 import { facilityDateSelection } from '../facilityDateSelection'
+import type { AdminMe } from '../AdminLayout'
+import { changedFacilityDates } from '../../../lib/facilityDateChanges'
 
 type NobuRoomSettingsCore = {
   availableDays:  number[]
@@ -50,6 +52,7 @@ function emptySchedule(): PerDaySchedule {
 const SETTINGS_CACHE_KEY = 'settings:nobu-room'
 
 export default function NobuRoomSettings() {
+  const restricted = !useOutletContext<AdminMe>().isAdmin
   const cached = getPageCache<NobuRoomSettingsResponse>(SETTINGS_CACHE_KEY)
   const [current, setCurrent]               = useState<NobuRoomSettingsResponse | null>(cached ?? null)
   const [availableDays, setAvailableDays]   = useState<number[]>(cached?.availableDays ?? [0,1,2,3,4,5,6])
@@ -75,7 +78,7 @@ export default function NobuRoomSettings() {
   const [seikyoError, setSeikyoError] = useState('')
   const { showToast } = useToast()
 
-  useEffect(() => { load(); loadPresets() }, [])
+  useEffect(() => { load(); if (!restricted) loadPresets() }, [])
 
   useEffect(() => {
     let active = true
@@ -201,7 +204,7 @@ export default function NobuRoomSettings() {
       editingScheduled ? editingScheduledDate : null,
     )
   }, [current, scheduledChanges, editingScheduled, editingScheduledDate, availableDays, extraDates, excludedDates, timeSlots, perDaySchedule, effectiveFrom])
-  const changeCount = changes.recurring + changes.dated
+  const changeCount = (restricted ? 0 : changes.recurring) + changes.dated
   const isDirty = changeCount > 0
   const { isExtraDateDisabled, isExcludedDateDisabled } = facilityDateSelection(
     current?.availableDays ?? availableDays,
@@ -235,6 +238,13 @@ export default function NobuRoomSettings() {
   function goToConfirm() {
     if (!isDirty) return
     setMessage(null)
+    if (restricted && (!effectiveFrom || effectiveFrom < todayJST() || [
+      ...changedFacilityDates(current?.extraDates ?? [], extraDates),
+      ...changedFacilityDates(current?.excludedDates ?? [], excludedDates),
+    ].some((date) => date < effectiveFrom))) {
+      setMessage({ type: 'error', text: '適用日は今日以降を指定し、適用日より前の日付は変更しないでください' })
+      return
+    }
     if (changes.recurring > 0 && (timeSlots.length === 0 || timeSlots.some((s) => !s.label.trim() || !s.value.trim()))) {
       setMessage({ type: 'error', text: '営業時間枠を全て入力してください' })
       return
@@ -243,7 +253,7 @@ export default function NobuRoomSettings() {
       setMessage({ type: 'error', text: '営業時間枠が重複しています' })
       return
     }
-    if (findAllConflicts({
+    if (!restricted && findAllConflicts({
       ...perDaySchedule,
       byWeekday: changes.recurring > 0 ? perDaySchedule.byWeekday : {},
       byDate: changes.dated > 0 ? perDaySchedule.byDate : {},
@@ -274,7 +284,7 @@ export default function NobuRoomSettings() {
       const res = await adminFetch('/api/admin/nobu-room-settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: JSON.stringify(restricted ? { extraDates, excludedDates, effectiveFrom, mirrorDateChanges: hasDateChanges && mirrorDateChanges } : {
           availableDays, extraDates, excludedDates, timeSlots, perDaySchedule, effectiveFrom,
           previousEffectiveFrom: editingScheduledDate,
           saveRecurring: changes.recurring > 0,
@@ -329,13 +339,13 @@ export default function NobuRoomSettings() {
         <table className="w-full text-[0.9rem]">
           <tbody>
             {([
-              ['適用日',       changes.recurring > 0 ? effectiveFrom : '即時反映'],
+              ['適用日',       restricted || changes.recurring > 0 ? effectiveFrom : '即時反映'],
               ['利用可能曜日', availableDays.length === 0 ? 'なし' : availableDays.map(d => WEEK_DAYS[d]).join('・')],
               ['営業時間枠',   `${timeSlots.length}件`],
               ['追加日',       `${extraDates.length}件`],
               ['除外日',       `${excludedDates.length}件`],
               ['曜日/日付別',  perDaySchedule.enabled ? '有効' : '無効'],
-            ] as [string, string][]).map(([label, value]) => (
+            ] as [string, string][]).filter(([label]) => !restricted || ['適用日', '追加日', '除外日'].includes(label)).map(([label, value]) => (
               <tr key={label} className="border-b border-line last:border-0">
                 <td className="py-3 pr-4 text-ink-sub font-medium w-36 text-[0.88rem]">{label}</td>
                 <td className="py-3 font-semibold text-ink">{value}</td>
@@ -370,6 +380,7 @@ export default function NobuRoomSettings() {
 
       {message && <div className="banner-error">{message.text}</div>}
 
+      <fieldset disabled={restricted} className={`border-0 m-0 p-0 min-w-0 ${restricted ? 'opacity-50' : ''}`}>
       {editingScheduled && (
         <div className="banner-warn">
           <span className="icon icon-sm align-middle">edit</span>
@@ -505,6 +516,8 @@ export default function NobuRoomSettings() {
         </div>
       </div>
 
+      </fieldset>
+
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="admin-card">
           <h2 className="text-base font-bold mb-3">追加日 <span className="text-xs font-medium text-brand">即時反映</span></h2>
@@ -514,10 +527,11 @@ export default function NobuRoomSettings() {
           <DateListEditor
             dates={extraDates}
             onChange={setExtraDates}
-            min={todayJST()}
+            min={restricted && effectiveFrom > todayJST() ? effectiveFrom : todayJST()}
             emptyText="追加日なし"
             label="予約可能にする日を選択"
             isDateDisabled={isExtraDateDisabled}
+            isRemovalDisabled={(date) => restricted && date < effectiveFrom}
           />
         </div>
 
@@ -529,10 +543,11 @@ export default function NobuRoomSettings() {
           <DateListEditor
             dates={excludedDates}
             onChange={setExcludedDates}
-            min={todayJST()}
+            min={restricted && effectiveFrom > todayJST() ? effectiveFrom : todayJST()}
             emptyText="除外日なし"
             label="予約不可にする日を選択"
             isDateDisabled={isExcludedDateDisabled}
+            isRemovalDisabled={(date) => restricted && date < effectiveFrom}
           />
 
           {hasDateOverlap && (
@@ -547,7 +562,8 @@ export default function NobuRoomSettings() {
       <div className="admin-card">
         <h2 className="text-base font-bold mb-3">適用日</h2>
         <p className="text-[0.85rem] text-ink-sub mb-3">
-          営業曜日、通常の時間枠、曜日別ルールは、指定日以降の予約に適用します。追加日・除外日・特定日ルールは保存時に反映します。
+          {restricted ? '変更できるのは、指定日以降が予約対象日の追加日・除外日です。保存すると即時反映します。'
+            : '営業曜日、通常の時間枠、曜日別ルールは、指定日以降の予約に適用します。追加日・除外日・特定日ルールは保存時に反映します。'}
         </p>
         <DatePicker value={effectiveFrom} onChange={setEffectiveFrom} min={todayJST()} />
       </div>
@@ -558,6 +574,7 @@ export default function NobuRoomSettings() {
 
       <hr className="border-line my-6" />
 
+      <fieldset disabled={restricted} className={`border-0 m-0 p-0 min-w-0 ${restricted ? 'opacity-50' : ''}`}>
       <div className="admin-card">
         <h2 className="text-base font-bold mb-1">時間プリセット</h2>
         <p className="text-[0.85rem] text-ink-sub mb-4">
@@ -626,6 +643,8 @@ export default function NobuRoomSettings() {
           onConfirm={execCancelScheduled}
         />
       )}
+
+      </fieldset>
 
       {blocker.state === 'blocked' && (
         <div className="modal-backdrop" onClick={() => blocker.reset()}>

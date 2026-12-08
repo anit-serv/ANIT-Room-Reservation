@@ -42,6 +42,7 @@ export default function Login() {
   const displayError = exchangeError ?? (urlError
     ? urlError === 'database_quota'     ? DATABASE_QUOTA_MESSAGE
       : urlError === 'not_admin'           ? '管理者として登録されていません'
+      : urlError === 'not_manager'         ? '管理画面へのアクセス権限が必要です'
       : urlError === 'invalid'            ? '認証に失敗しました'
       : urlError === 'invalid_invitation' ? '招待リンクは使用済みか無効です'
       : 'ログインに失敗しました'

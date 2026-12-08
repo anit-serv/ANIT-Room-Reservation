@@ -366,7 +366,7 @@ function UserDetail({
       {data && banConfirm && (
         <ConfirmDialog
           title={data.user.banned ? 'BANを解除しますか？' : 'このユーザーをBANしますか？'}
-          message={data.user.banned ? 'このユーザーのBANを解除します。削除した権限は復元されません。' : 'このユーザーをBANし、管理者・部屋取り権限をすべて削除します。'}
+          message={data.user.banned ? 'このユーザーのBANを解除します。削除した権限は復元されません。' : 'このユーザーをBANし、付与されている部屋取り・サークル代表の権限を削除します。'}
           confirmLabel={data.user.banned ? '解除' : 'BAN'}
           onClose={() => setBanConfirm(false)}
           onConfirm={execToggleBan}

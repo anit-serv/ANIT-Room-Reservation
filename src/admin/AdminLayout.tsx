@@ -1,9 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom'
+import { Navigate, NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom'
 import { getAdminToken, clearAdminToken, adminFetch } from './auth'
 import Skeleton from '../components/Skeleton'
+import { ROOM_SETTINGS_PATH, canAccessSettingsPath } from './roomRoutes'
+import type { RoomAuthority } from '../../lib/roomManagerPermissions'
 
-type AdminMe = { userId: string; displayName: string; pictureUrl: string | null }
+export type AdminMe = { userId: string; displayName: string; pictureUrl: string | null; isAdmin: boolean; isSuperAdmin: boolean; authorities: RoomAuthority[] }
+export type AdminOutletContext = AdminMe & { updateAuthorities: (authorities: RoomAuthority[]) => void }
 type DropdownData = { for: 'reservations' | 'settings'; top: number; left: number; width: number }
 
 const SIDEBAR_CLS = 'w-60 bg-surface border-r border-line p-3 pt-5 flex flex-col sticky top-0 h-dvh max-md:w-full max-md:h-auto max-md:static max-md:border-r-0 max-md:border-b max-md:p-3 max-md:relative'
@@ -15,11 +18,21 @@ const LINK_IDLE    = 'text-ink-sub hover:bg-bg hover:text-ink'
 const SUBLINK_BASE = 'flex items-center gap-2 pl-8 pr-3 py-2 rounded-lg text-[0.85rem] font-medium transition-colors no-underline '
 const SUBLINK_MOB  = 'flex items-center gap-2 px-3 py-2 rounded-lg text-[0.85rem] font-medium transition-colors no-underline flex-shrink-0 '
 
+const SETTINGS_LINKS = [
+  { path: '/admin/settings/nobu', label: '農部生協' },
+  { path: '/admin/settings/nobu-room', label: '農部室' },
+  { path: '/admin/settings/kobu', label: '工部室' },
+  { path: '/admin/settings/nobu-notifications', label: 'BAND通知状況' },
+  { path: ROOM_SETTINGS_PATH, label: '農部生協部屋取り' },
+]
+
 export default function AdminLayout() {
   const navigate = useNavigate()
   const location = useLocation()
   const [authError, setAuthError] = useState('')
   const [me, setMe] = useState<AdminMe | null>(null)
+  const settingsLinks = me ? SETTINGS_LINKS.filter(({ path }) => me.isAdmin || canAccessSettingsPath(path, me.authorities)) : []
+  const onDashboard = location.pathname.replace(/\/+$/, '') === '/admin'
 
   const reservationsOpen = location.pathname.startsWith('/admin/reservations')
   const settingsOpen     = location.pathname.startsWith('/admin/settings')
@@ -156,9 +169,13 @@ export default function AdminLayout() {
   useEffect(() => {
     const token = getAdminToken()
     if (!token) { navigate('/admin/login', { replace: true }); return }
-    adminFetch('/api/admin/auth/me')
+    adminFetch('/api/admin/auth/access')
       .then(async (r) => {
-        if (r.status === 401 || r.status === 403) { clearAdminToken(); navigate('/admin/login', { replace: true }); return }
+        if (r.status === 401 || r.status === 403) {
+          clearAdminToken()
+          navigate(r.status === 403 ? '/admin/login?error=not_manager' : '/admin/login', { replace: true })
+          return
+        }
         const data = await r.json()
         if (!r.ok) throw new Error(data.error ?? 'サーバーへ接続できませんでした')
         setMe(data)
@@ -169,6 +186,10 @@ export default function AdminLayout() {
   function handleLogout() {
     clearAdminToken()
     navigate('/admin/login', { replace: true })
+  }
+
+  function updateAuthorities(authorities: RoomAuthority[]) {
+    setMe((current) => current ? { ...current, authorities } : current)
   }
 
   if (authError) return <main className="min-h-dvh bg-bg flex items-center justify-center p-4">
@@ -191,6 +212,7 @@ export default function AdminLayout() {
             <span>ダッシュボード</span>
           </NavLink>
 
+          {me?.isAdmin && <>
           {/* 予約管理 アコーディオン */}
           <div className="max-md:flex-shrink-0">
             <button
@@ -232,6 +254,8 @@ export default function AdminLayout() {
             </div>
           </div>
 
+          </>}
+
           {/* 設定 アコーディオン */}
           <div className="max-md:flex-shrink-0">
             <button
@@ -256,27 +280,17 @@ export default function AdminLayout() {
             <div className={`grid transition-all duration-200 ease-out max-md:hidden ${settingsExpanded ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'}`}>
               <div className="overflow-hidden min-h-0">
                 <div className="flex flex-col gap-0.5 mt-0.5">
-                  <NavLink to="/admin/settings/nobu"
-                    className={({ isActive }) => SUBLINK_BASE + (isActive ? LINK_ACTIVE : LINK_IDLE)}>
-                    農部生協
-                  </NavLink>
-                  <NavLink to="/admin/settings/nobu-room"
-                    className={({ isActive }) => SUBLINK_BASE + (isActive ? LINK_ACTIVE : LINK_IDLE)}>
-                    農部室
-                  </NavLink>
-                  <NavLink to="/admin/settings/kobu"
-                    className={({ isActive }) => SUBLINK_BASE + (isActive ? LINK_ACTIVE : LINK_IDLE)}>
-                    工部室
-                  </NavLink>
-                  <NavLink to="/admin/settings/nobu-notifications"
-                    className={({ isActive }) => SUBLINK_BASE + (isActive ? LINK_ACTIVE : LINK_IDLE)}>
-                    BAND通知状況
-                  </NavLink>
+                  {settingsLinks.map(({ path, label }) => (
+                    <NavLink key={path} to={path} className={({ isActive }) => SUBLINK_BASE + (isActive ? LINK_ACTIVE : LINK_IDLE)}>
+                      {label}
+                    </NavLink>
+                  ))}
                 </div>
               </div>
             </div>
           </div>
 
+          {me?.isAdmin && <>
           <NavLink to="/admin/users"
             className={({ isActive }) => LINK_BASE + (isActive ? LINK_ACTIVE : LINK_IDLE)}>
             <span className="icon">group</span>
@@ -295,6 +309,11 @@ export default function AdminLayout() {
             <span>監査ログ</span>
           </NavLink>
 
+          </>}
+          {me && <button type="button" onClick={handleLogout}
+            className={LINK_BASE + LINK_IDLE + ' md:hidden bg-transparent border-0 cursor-pointer'}>
+            <span className="icon">logout</span>ログアウト
+          </button>}
         </nav>
 
         <div className="flex items-center gap-2 px-3 py-2.5 text-[0.85rem] text-ink-sub border-t border-line mt-2 max-md:hidden">
@@ -331,17 +350,18 @@ export default function AdminLayout() {
                 <NavLink to="/admin/reservations/nobu-room" onClick={closeDropdown} className={({ isActive }) => SUBLINK_MOB + (isActive ? LINK_ACTIVE : LINK_IDLE)}>農部室</NavLink>
                 <NavLink to="/admin/reservations/kobu"      onClick={closeDropdown} className={({ isActive }) => SUBLINK_MOB + (isActive ? LINK_ACTIVE : LINK_IDLE)}>工部室</NavLink>
               </>) : (<>
-                <NavLink to="/admin/settings/nobu"          onClick={closeDropdown} className={({ isActive }) => SUBLINK_MOB + (isActive ? LINK_ACTIVE : LINK_IDLE)}>農部生協</NavLink>
-                <NavLink to="/admin/settings/nobu-room"     onClick={closeDropdown} className={({ isActive }) => SUBLINK_MOB + (isActive ? LINK_ACTIVE : LINK_IDLE)}>農部室</NavLink>
-                <NavLink to="/admin/settings/kobu"          onClick={closeDropdown} className={({ isActive }) => SUBLINK_MOB + (isActive ? LINK_ACTIVE : LINK_IDLE)}>工部室</NavLink>
-                <NavLink to="/admin/settings/nobu-notifications" onClick={closeDropdown} className={({ isActive }) => SUBLINK_MOB + (isActive ? LINK_ACTIVE : LINK_IDLE)}>BAND通知状況</NavLink>
+                {settingsLinks.map(({ path, label }) => (
+                  <NavLink key={path} to={path} onClick={closeDropdown}
+                    className={({ isActive }) => SUBLINK_MOB + (isActive ? LINK_ACTIVE : LINK_IDLE)}>{label}</NavLink>
+                ))}
               </>)}
             </div>
           </div>
         )}
       </aside>
       <main className={MAIN_CLS}>
-        {me ? <Outlet /> : <AdminAuthLoading />}
+        {!me ? <AdminAuthLoading /> : me.isAdmin || onDashboard || canAccessSettingsPath(location.pathname, me.authorities)
+          ? <Outlet context={{ ...me, updateAuthorities } satisfies AdminOutletContext} /> : <Navigate to="/admin" replace />}
       </main>
     </div>
   )

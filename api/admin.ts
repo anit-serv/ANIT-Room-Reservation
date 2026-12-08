@@ -1,6 +1,7 @@
 import { isFirestoreQuotaError, DATABASE_QUOTA_MESSAGE, SERVICE_UNAVAILABLE_MESSAGE } from '../lib/serviceErrors'
 import { prepareOperationPlans } from '../lib/operationPlanStore'
 import { prepareFacilityDateMirror } from '../lib/facilityDateMirror'
+import { changedFacilityDates } from '../lib/facilityDateChanges'
 import type { PlanWarning, OperationImpact } from '../lib/operationPlan'
 import { VercelRequest, VercelResponse } from '@vercel/node'
 import * as admin from 'firebase-admin'
@@ -15,7 +16,8 @@ import { refreshScheduler, markSchedulerDirty } from '../lib/scheduler'
 import { getRoomPreferenceConfig } from '../lib/roomPreference'
 import { refreshLotterySlot } from '../lib/roomAllocation'
 import roomHandler from '../lib/roomHandler'
-import { roomManagerIds, roomManagerUpdate } from '../lib/roomManagerPermissions'
+import { isRoomAuthority, prepareInitialRepresentatives, readRoomAuthority, roomAuthorities, roomAuthorityRef, roomManagerIds, roomManagerUpdate, type RoomAuthority } from '../lib/roomManagerPermissions'
+import { verifyRoomManager, verifyRoomUserId } from '../lib/verifyRoomManager'
 import {
   addDaysJST,
   BASE_EFFECTIVE_FROM,
@@ -104,6 +106,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (path === 'auth/callback') return handleAuthCallback(req, res)
   if (path === 'auth/exchange') return handleAuthExchange(req, res)
   if (path === 'auth/me')       return handleAuthMe(req, res)
+  if (path === 'auth/access')   return handleManagementAccess(req, res)
 
   // 設定
   if (path === 'settings/operation-preview' && req.method === 'POST') return handleSettings(req, res, true)
@@ -233,14 +236,12 @@ async function handleAuthExchange(req: VercelRequest, res: VercelResponse) {
 // ─── LINE Login OAuth 開始 ──────────────────────────────
 function handleAuthStart(req: VercelRequest, res: VercelResponse) {
   const state = crypto.randomBytes(16).toString('hex')
-  const role = req.query.role === 'room' ? 'room' : 'admin'
   const baseUrl = `https://${req.headers.host}`
   const redirectUri = `${baseUrl}/api/admin/auth/callback`
 
   res.setHeader(
     'Set-Cookie',
-    [`admin_oauth_state=${state}; HttpOnly; Secure; SameSite=Lax; Max-Age=600; Path=/`,
-      `admin_oauth_role=${role}; HttpOnly; Secure; SameSite=Lax; Max-Age=600; Path=/`]
+    `admin_oauth_state=${state}; HttpOnly; Secure; SameSite=Lax; Max-Age=600; Path=/`
   )
 
   const authUrl = new URL('https://access.line.me/oauth2/v2.1/authorize')
@@ -257,7 +258,7 @@ function handleAuthStart(req: VercelRequest, res: VercelResponse) {
 async function handleAuthCallback(req: VercelRequest, res: VercelResponse) {
   const baseUrl = `https://${req.headers.host}`
   const cookies = parseCookies(req.headers.cookie)
-  const loginUrl = cookies.admin_oauth_role === 'room' ? `${baseUrl}/room/login` : `${baseUrl}/admin/login`
+  const loginUrl = `${baseUrl}/admin/login`
 
   try {
     const { code, state } = req.query as { code?: string; state?: string }
@@ -309,22 +310,15 @@ async function handleAuthCallback(req: VercelRequest, res: VercelResponse) {
     ]
     res.setHeader('Set-Cookie', clearCookies)
     if (cookies.admin_invitation) {
-      const authority = await redeemAuthorityInvitation(cookies.admin_invitation, userId, lineName ?? '')
-      return redirectWithAuthCode(res, authority === 'room' ? `${baseUrl}/room/login` : `${baseUrl}/admin/login`, accessToken)
+      await redeemAuthorityInvitation(cookies.admin_invitation, userId, lineName ?? '')
+      return redirectWithAuthCode(res, loginUrl, accessToken)
     }
 
-    if (cookies.admin_oauth_role === 'room') {
-      const [manager, adminDoc, user] = await Promise.all([
-        db.collection('settings').doc('room-manager').get(),
-        db.collection('admins').doc(userId).get(),
-        db.collection('users').doc(userId).get(),
-      ])
-      if (user.data()?.banned === true || (!adminDoc.exists && !roomManagerIds(manager.data()).includes(userId))) {
-        return res.redirect(302, `${loginUrl}?error=not_manager`)
-      }
-    } else {
-      const adminDoc = await db.collection('admins').doc(userId).get()
-      if (!adminDoc.exists) return res.redirect(302, `${loginUrl}?error=not_admin`)
+    try {
+      await verifyRoomUserId(userId, true)
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Forbidden') return res.redirect(302, `${loginUrl}?error=not_manager`)
+      throw error
     }
     return redirectWithAuthCode(res, loginUrl, accessToken)
   } catch (err) {
@@ -339,7 +333,6 @@ async function redeemAuthorityInvitation(token: string, userId: string, displayN
   const inviteRef = db.collection('invitations').doc(token)
   const targetUserRef = db.collection('users').doc(userId)
   const targetAdminRef = db.collection('admins').doc(userId)
-  const managerRef = db.collection('settings').doc('room-manager')
   let authority = ''
   let sourceId = ''
   let operation = ''
@@ -353,32 +346,34 @@ async function redeemAuthorityInvitation(token: string, userId: string, displayN
     authority = data.authority
     sourceId = data.sourceId
     operation = data.kind === 'grant' ? 'add' : 'transfer'
-    if (!['super', 'admin', 'room'].includes(authority) || !sourceId || sourceId === userId) {
+    if (!(authority === 'super' || authority === 'admin' || isRoomAuthority(authority)) || !sourceId || sourceId === userId) {
       throw new Error('移譲リンクが無効です')
     }
-    const [user, targetAdmin, sourceAdmin, actorAdmin, manager] = await Promise.all([
+    const [user, targetAdmin, sourceAdmin, actorAdmin, membership] = await Promise.all([
       tx.get(targetUserRef), tx.get(targetAdminRef),
       tx.get(db.collection('admins').doc(sourceId)),
-      tx.get(db.collection('admins').doc(data.createdBy)), tx.get(managerRef),
+      tx.get(db.collection('admins').doc(data.createdBy)), isRoomAuthority(authority) ? readRoomAuthority(db, authority, tx) : null,
     ])
     if (!user.exists || user.data()?.banned === true) throw new Error('利用停止中または未登録のユーザーには移譲できません')
     const targetLabel = user.data()?.displayName ?? displayName
     if (data.kind === 'grant') {
       if (!actorAdmin.exists || data.createdBy !== sourceId ||
           (authority === 'admin' && actorAdmin.data()?.isSuperAdmin !== true) ||
-          !['admin', 'room'].includes(authority)) throw new Error('権限を追加できません')
+          !(authority === 'admin' || membership)) throw new Error('権限を追加できません')
       if (authority === 'admin') {
         if (targetAdmin.exists) throw new Error('既に管理者権限があります')
         tx.set(targetAdminRef, { displayName: targetLabel, addedAt: new Date(), addedBy: sourceId })
-      } else {
-        const ids = roomManagerIds(manager.data())
-        if (ids.includes(userId)) throw new Error('既に部屋取り権限があります')
-        tx.set(managerRef, roomManagerUpdate([...ids, userId], sourceId))
+      } else if (membership) {
+        const { ids, ref } = membership
+        if (ids.includes(userId)) throw new Error('既にこの権限があります')
+        tx.set(ref, roomManagerUpdate([...ids, userId], sourceId))
       }
     } else if (authority === 'super') {
       if (!sourceAdmin.exists || sourceAdmin.data()?.isSuperAdmin !== true || data.createdBy !== sourceId) {
         throw new Error('権限元のスーパー管理者が見つかりません')
       }
+      const writeInitialRepresentatives = await prepareInitialRepresentatives(db, tx, sourceId)
+      writeInitialRepresentatives()
       tx.update(sourceAdmin.ref, { isSuperAdmin: admin.firestore.FieldValue.delete() })
       tx.set(targetAdminRef, { displayName: targetLabel, isSuperAdmin: true,
         ...(targetAdmin.exists ? {} : { addedAt: new Date(), addedBy: sourceId }) }, { merge: true })
@@ -388,21 +383,21 @@ async function redeemAuthorityInvitation(token: string, userId: string, displayN
           targetAdmin.exists) throw new Error('管理者権限を移譲できません')
       tx.delete(sourceAdmin.ref)
       tx.set(targetAdminRef, { displayName: targetLabel, addedAt: new Date(), addedBy: data.createdBy })
-    } else {
-      const ids = roomManagerIds(manager.data())
-      if (ids.includes(userId)) throw new Error('移譲先は既に部屋取り以上の権限があります')
+    } else if (membership) {
+      const { ids, ref } = membership
+      if (ids.includes(userId)) throw new Error('移譲先は既にこの権限があります')
       if (data.roomScope === 'self') {
-        if (!ids.includes(sourceId) || data.createdBy !== sourceId) throw new Error('権限元の部屋取り担当者が見つかりません')
-        tx.set(managerRef, roomManagerUpdate([...ids.filter((id) => id !== sourceId), userId], sourceId))
+        if (!ids.includes(sourceId) || data.createdBy !== sourceId) throw new Error('権限元の担当者が見つかりません')
+        tx.set(ref, roomManagerUpdate([...ids.filter((id) => id !== sourceId), userId], sourceId))
       } else {
         if (!actorAdmin.exists || data.createdBy !== sourceId) throw new Error('権限元の管理者が見つかりません')
-        tx.set(managerRef, roomManagerUpdate([userId], sourceId))
+        tx.set(ref, roomManagerUpdate([userId], sourceId))
       }
     }
     tx.update(inviteRef, { used: true, usedAt: new Date(), usedBy: userId })
   })
   await audit({ userId: sourceId, displayName: '' }, `admin.${authority}.${operation}`, {
-    targetType: authority === 'room' ? 'room-manager' : 'admin', targetId: userId,
+    targetType: isRoomAuthority(authority) ? 'room-manager' : 'admin', targetId: userId,
     details: { from: sourceId, to: userId, via: 'link' },
   })
   return authority
@@ -420,7 +415,6 @@ async function handleTransferInviteAccept(req: VercelRequest, res: VercelRespons
   const state = crypto.randomBytes(16).toString('hex')
   res.setHeader('Set-Cookie', [
     `admin_oauth_state=${state}; HttpOnly; Secure; SameSite=Lax; Max-Age=600; Path=/`,
-    `admin_oauth_role=${data.authority === 'room' ? 'room' : 'admin'}; HttpOnly; Secure; SameSite=Lax; Max-Age=600; Path=/`,
     `admin_invitation=${token}; HttpOnly; Secure; SameSite=Lax; Max-Age=600; Path=/`,
   ])
   const authUrl = new URL('https://access.line.me/oauth2/v2.1/authorize')
@@ -438,6 +432,16 @@ async function handleAuthMe(req: VercelRequest, res: VercelResponse) {
   try {
     const info = await verifyAdmin(req.headers.authorization)
     return res.status(200).json(info)
+  } catch (err: any) {
+    if (err.message === 'Forbidden' || err.message === 'Unauthorized') return res.status(err.message === 'Forbidden' ? 403 : 401).json({ error: err.message })
+    return res.status(503).json({ error: isFirestoreQuotaError(err) ? DATABASE_QUOTA_MESSAGE : SERVICE_UNAVAILABLE_MESSAGE })
+  }
+}
+
+async function handleManagementAccess(req: VercelRequest, res: VercelResponse) {
+  if (req.method !== 'GET') return res.status(405).json({ error: 'Method Not Allowed' })
+  try {
+    return res.status(200).json(await verifyRoomManager(req.headers.authorization, true))
   } catch (err: any) {
     if (err.message === 'Forbidden' || err.message === 'Unauthorized') return res.status(err.message === 'Forbidden' ? 403 : 401).json({ error: err.message })
     return res.status(503).json({ error: isFirestoreQuotaError(err) ? DATABASE_QUOTA_MESSAGE : SERVICE_UNAVAILABLE_MESSAGE })
@@ -1618,12 +1622,16 @@ async function handleAdminsList(req: VercelRequest, res: VercelResponse) {
     const status = err.message === 'Forbidden' ? 403 : 401
     return res.status(status).json({ error: err.message })
   }
-  const [snapshot, managerDoc] = await Promise.all([
+  const [snapshot, ...roleDocs] = await Promise.all([
     db.collection('admins').get(),
-    db.collection('settings').doc('room-manager').get(),
+    ...roomAuthorities.map((authority) => roomAuthorityRef(db, authority).get()),
   ])
-  const managerData = managerDoc.data()
-  const managerIds = roomManagerIds(managerData)
+  const superIds = snapshot.docs.filter((doc) => doc.data().isSuperAdmin === true).map((doc) => doc.id)
+  const idsByRole = new Map(roomAuthorities.map((authority, index) => [
+    authority, roleDocs[index].exists || authority === 'room' ? roomManagerIds(roleDocs[index].data()) : superIds,
+  ]))
+  const authoritiesFor = (id: string) => roomAuthorities.filter((authority) => idsByRole.get(authority)?.includes(id))
+  const managerIds = [...new Set([...idsByRole.values()].flat())]
   const userIds = [...new Set([...snapshot.docs.map((d) => d.id), ...managerIds])]
   const userDocs = userIds.length > 0
     ? await db.getAll(...userIds.map((id) => db.collection('users').doc(id)))
@@ -1639,21 +1647,25 @@ async function handleAdminsList(req: VercelRequest, res: VercelResponse) {
       pictureUrl: pictureMap[d.id] ?? null,
       isAdmin: true,
       isSuperAdmin: data.isSuperAdmin === true,
-      isRoomManager: managerIds.includes(d.id),
+      isRoomManager: authoritiesFor(d.id).includes('room'),
+      roomAuthorities: authoritiesFor(d.id),
       addedAt: data.addedAt?.toMillis?.() ?? null,
       addedBy: data.addedBy ?? null,
     }
   })
   for (const managerId of managerIds.filter((id) => !snapshot.docs.some((doc) => doc.id === id))) {
+    const authorities = authoritiesFor(managerId)
+    const roleData = roleDocs[roomAuthorities.indexOf(authorities[0])]?.data()
     admins.push({
       userId: managerId,
-      displayName: userDocs.find((doc) => doc.id === managerId)?.data()?.displayName ?? managerData?.displayName ?? '',
+      displayName: userDocs.find((doc) => doc.id === managerId)?.data()?.displayName ?? roleData?.displayName ?? '',
       pictureUrl: pictureMap[managerId] ?? null,
       isAdmin: false,
       isSuperAdmin: false,
-      isRoomManager: true,
-      addedAt: managerData?.updatedAt?.toMillis?.() ?? null,
-      addedBy: managerData?.updatedBy ?? null,
+      isRoomManager: authorities.includes('room'),
+      roomAuthorities: authorities,
+      addedAt: roleData?.updatedAt?.toMillis?.() ?? null,
+      addedBy: roleData?.updatedBy ?? null,
     })
   }
   admins.sort((a, b) => {
@@ -1699,7 +1711,7 @@ async function handleAdminPermissionLink(req: VercelRequest, res: VercelResponse
     return res.status(err.message === 'Forbidden' ? 403 : 401).json({ error: err.message })
   }
   const authority = (req.body ?? {}).authority
-  if (authority !== 'admin' && authority !== 'room') {
+  if (authority !== 'admin' && !isRoomAuthority(authority)) {
     return res.status(400).json({ error: '追加する権限を選択してください' })
   }
   if (authority === 'admin' && !me.isSuperAdmin) {
@@ -1724,7 +1736,7 @@ async function handleAdminPermissions(req: VercelRequest, res: VercelResponse) {
   const { userId, authority, operation } = (req.body ?? {}) as {
     userId?: string; authority?: string; operation?: string
   }
-  if (!userId || !['admin', 'room'].includes(authority ?? '') || !['add', 'remove'].includes(operation ?? '')) {
+  if (!userId || !(authority === 'admin' || isRoomAuthority(authority)) || !['add', 'remove'].includes(operation ?? '')) {
     return res.status(400).json({ error: 'ユーザー、権限、操作を選択してください' })
   }
   if (authority === 'admin' && !me.isSuperAdmin) {
@@ -1738,12 +1750,11 @@ async function handleAdminPermissions(req: VercelRequest, res: VercelResponse) {
   const actorRef = db.collection('admins').doc(me.userId)
   const userRef = db.collection('users').doc(userId)
   const targetRef = db.collection('admins').doc(userId)
-  const managerRef = db.collection('settings').doc('room-manager')
   let targetLabel = ''
   try {
     await db.runTransaction(async (tx) => {
-      const [actor, user, target, manager] = await Promise.all([
-        tx.get(actorRef), tx.get(userRef), tx.get(targetRef), tx.get(managerRef),
+      const [actor, user, target, membership] = await Promise.all([
+        tx.get(actorRef), tx.get(userRef), tx.get(targetRef), isRoomAuthority(authority) ? readRoomAuthority(db, authority, tx) : null,
       ])
       if (!actor.exists || (authority === 'admin' && actor.data()?.isSuperAdmin !== true)) {
         throw new Error('操作する権限がありません')
@@ -1762,23 +1773,23 @@ async function handleAdminPermissions(req: VercelRequest, res: VercelResponse) {
           if (!target.exists) throw new Error('管理者権限がありません')
           tx.delete(targetRef)
         }
-      } else {
-        const ids = roomManagerIds(manager.data())
+      } else if (membership) {
+        const { ids, ref } = membership
         if (operation === 'add') {
-          if (ids.includes(userId)) throw new Error('既に部屋取り権限があります')
+          if (ids.includes(userId)) throw new Error('既にこの権限があります')
           ids.push(userId)
         } else {
-          if (!ids.includes(userId)) throw new Error('部屋取り権限がありません')
+          if (!ids.includes(userId)) throw new Error('この権限がありません')
           ids.splice(ids.indexOf(userId), 1)
         }
-        tx.set(managerRef, roomManagerUpdate(ids, me.userId))
+        tx.set(ref, roomManagerUpdate(ids, me.userId))
       }
     })
   } catch (err: any) {
     return res.status(400).json({ error: err.message })
   }
   await audit(me, `admin.${authority}.${operation}`, {
-    targetType: authority === 'room' ? 'room-manager' : 'admin', targetId: userId, targetLabel,
+    targetType: isRoomAuthority(authority) ? 'room-manager' : 'admin', targetId: userId, targetLabel,
   })
   return res.status(200).json({ success: true })
 }
@@ -1793,7 +1804,7 @@ async function handleAdminTransferLink(req: VercelRequest, res: VercelResponse) 
     return res.status(err.message === 'Forbidden' ? 403 : 401).json({ error: err.message })
   }
   const { authority, sourceUserId } = (req.body ?? {}) as { authority?: string; sourceUserId?: string }
-  if (!['super', 'admin', 'room'].includes(authority ?? '')) {
+  if (!(authority === 'super' || authority === 'admin' || isRoomAuthority(authority))) {
     return res.status(400).json({ error: '移譲する権限を選択してください' })
   }
   if (authority === 'super' && !me.isSuperAdmin) {
@@ -1825,7 +1836,7 @@ async function handleAdminTransfer(req: VercelRequest, res: VercelResponse) {
   const { userId, authority, sourceUserId } = (req.body ?? {}) as {
     userId?: string; authority?: string; sourceUserId?: string
   }
-  if (!userId || !['super', 'admin', 'room'].includes(authority ?? '')) {
+  if (!userId || !(authority === 'super' || authority === 'admin' || isRoomAuthority(authority))) {
     return res.status(400).json({ error: '移譲先と権限を選択してください' })
   }
   if (userId === me.userId) return res.status(400).json({ error: '自分自身には移譲できません' })
@@ -1841,23 +1852,24 @@ async function handleAdminTransfer(req: VercelRequest, res: VercelResponse) {
   const sourceRef = db.collection('admins').doc(me.userId)
   const adminSourceRef = db.collection('admins').doc(adminSourceId ?? me.userId)
   const targetRef = db.collection('admins').doc(userId)
-  const managerRef = db.collection('settings').doc('room-manager')
   let targetLabel = ''
   try {
     await db.runTransaction(async (tx) => {
-      const [user, source, adminSource, target, manager] = await Promise.all([
-        tx.get(userRef), tx.get(sourceRef), tx.get(adminSourceRef), tx.get(targetRef), tx.get(managerRef),
+      const [user, source, adminSource, target, membership] = await Promise.all([
+        tx.get(userRef), tx.get(sourceRef), tx.get(adminSourceRef), tx.get(targetRef), isRoomAuthority(authority) ? readRoomAuthority(db, authority, tx) : null,
       ])
       if (!user.exists) throw new Error('移譲先のユーザーが見つかりません')
       if (user.data()?.banned === true) throw new Error('利用停止中のユーザーには移譲できません')
       if (!source.exists) throw new Error('管理者権限がありません')
       targetLabel = user.data()?.displayName ?? ''
 
-      if (authority === 'room') {
-        if (roomManagerIds(manager.data()).includes(userId)) throw new Error('既に部屋取り権限を持っています')
-        tx.set(managerRef, { ...roomManagerUpdate([userId], me.userId), displayName: targetLabel })
+      if (membership) {
+        if (membership.ids.includes(userId)) throw new Error('既にこの権限があります')
+        tx.set(membership.ref, { ...roomManagerUpdate([userId], me.userId), displayName: targetLabel })
       } else if (authority === 'super') {
         if (source.data()?.isSuperAdmin !== true) throw new Error('スーパー管理者権限がありません')
+        const writeInitialRepresentatives = await prepareInitialRepresentatives(db, tx, me.userId)
+        writeInitialRepresentatives()
         tx.update(sourceRef, { isSuperAdmin: admin.firestore.FieldValue.delete() })
         tx.set(targetRef, { displayName: targetLabel, isSuperAdmin: true,
           ...(target.exists ? {} : { addedAt: new Date(), addedBy: me.userId }) }, { merge: true })
@@ -1875,7 +1887,7 @@ async function handleAdminTransfer(req: VercelRequest, res: VercelResponse) {
   }
 
   await audit(me, `admin.${authority}.transfer`, {
-    targetType: authority === 'room' ? 'room-manager' : 'admin', targetId: userId, targetLabel,
+    targetType: isRoomAuthority(authority) ? 'room-manager' : 'admin', targetId: userId, targetLabel,
     details: { from: authority === 'admin' ? adminSourceId : me.userId, to: userId },
   })
   return res.status(200).json({ success: true })
@@ -1914,6 +1926,8 @@ async function handleTransferSuper(req: VercelRequest, res: VercelResponse, targ
         throw new Error('利用停止中または未登録のユーザーには移譲できません')
       }
       targetLabel = targetDoc.data()?.displayName ?? ''
+      const writeInitialRepresentatives = await prepareInitialRepresentatives(db, tx, me.userId)
+      writeInitialRepresentatives()
       tx.update(meRef,     { isSuperAdmin: admin.firestore.FieldValue.delete() })
       tx.update(targetRef, { isSuperAdmin: true })
     })
@@ -1991,8 +2005,9 @@ async function handleTimeSlotPresetById(req: VercelRequest, res: VercelResponse,
 // ─── ダッシュボード（統計＋直近データを集約） ─────────
 async function handleDashboard(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method Not Allowed' })
+  let me: Awaited<ReturnType<typeof verifyRoomManager>>
   try {
-    await verifyAdmin(req.headers.authorization)
+    me = await verifyRoomManager(req.headers.authorization, true)
   } catch (err: any) {
     const status = err.message === 'Forbidden' ? 403 : 401
     return res.status(status).json({ error: err.message })
@@ -2008,9 +2023,9 @@ async function handleDashboard(req: VercelRequest, res: VercelResponse) {
       db.collection('reservations').where('date', '>=', `${todayStr}T00:00`).get(),
       db.collection('kobu_reservations').where('date', '>=', todayStr).where('date', '<=', in7DaysStr).get(),
       db.collection('nobu_room_reservations').where('date', '>=', todayStr).where('date', '<=', in7DaysStr).get(),
-      db.collection('users').get(),
-      db.collection('admins').get(),
-      db.collection('auditLogs').orderBy('createdAt', 'desc').limit(8).get(),
+      me.isAdmin ? db.collection('users').get() : null,
+      me.isAdmin ? db.collection('admins').get() : null,
+      me.isAdmin ? db.collection('auditLogs').orderBy('createdAt', 'desc').limit(8).get() : null,
     ])
 
     // 農部生協 統計
@@ -2018,7 +2033,6 @@ async function handleDashboard(req: VercelRequest, res: VercelResponse) {
     const pendingCount   = nobuAll.filter((r) => r.status === 'pending').length
     const confirmedCount = nobuAll.filter((r) => r.status === 'confirmed').length
     const nobuToday      = nobuAll.filter((r) => (r.date ?? '').startsWith(todayStr)).length
-    const bannedCount    = usersSnap.docs.filter((d) => d.data().banned === true).length
 
     // 工部室・農部室 統計
     const kobuAll      = kobuSnap.docs.map((d) => ({ id: d.id, ...d.data() } as any)).filter((r) => r.status !== 'cancelled')
@@ -2028,6 +2042,14 @@ async function handleDashboard(req: VercelRequest, res: VercelResponse) {
     const nobuRoomAll  = nobuRoomSnap.docs.map((d) => ({ id: d.id, ...d.data() } as any)).filter((r) => r.status !== 'cancelled')
     const nobuRoomToday = nobuRoomAll.filter((r) => r.date === todayStr).length
     const nobuRoomWeek  = nobuRoomAll.length
+
+    const stats = {
+      nobu: { pending: pendingCount, confirmed: confirmedCount, today: nobuToday },
+      kobu: { today: kobuToday, week: kobuWeek },
+      nobuRoom: { today: nobuRoomToday, week: nobuRoomWeek },
+    }
+    if (!usersSnap || !adminsSnap || !logsSnap) return res.status(200).json({ stats })
+    const bannedCount = usersSnap.docs.filter((d) => d.data().banned === true).length
 
     // 全施設の直近予約（7日以内・最大10件）を合体してソート
     const nobuUpcoming = nobuAll
@@ -2090,9 +2112,7 @@ async function handleDashboard(req: VercelRequest, res: VercelResponse) {
 
     return res.status(200).json({
       stats: {
-        nobu:    { pending: pendingCount, confirmed: confirmedCount, today: nobuToday },
-        kobu:    { today: kobuToday,    week: kobuWeek },
-        nobuRoom:{ today: nobuRoomToday, week: nobuRoomWeek },
+        ...stats,
         users:   { total: usersSnap.size, banned: bannedCount },
         adminCount: adminsSnap.size,
       },
@@ -2253,25 +2273,24 @@ async function handleUserById(req: VercelRequest, res: VercelResponse, userId: s
     if (banned && userId === me.userId) return res.status(400).json({ error: '自分自身はBANできません' })
     const actorRef = db.collection('admins').doc(me.userId)
     const targetAdminRef = db.collection('admins').doc(userId)
-    const managerRef = db.collection('settings').doc('room-manager')
     let targetLabel = ''
     let removedAdmin = false
-    let removedRoomManager = false
+    let removedAuthorities: RoomAuthority[] = []
     try {
       await db.runTransaction(async (tx) => {
-        const [actorDoc, targetSnap, targetAdminDoc, managerDoc] = await Promise.all([
-          tx.get(actorRef), tx.get(userRef), tx.get(targetAdminRef), tx.get(managerRef),
+        const [actorDoc, targetSnap, targetAdminDoc, ...memberships] = await Promise.all([
+          tx.get(actorRef), tx.get(userRef), tx.get(targetAdminRef), ...roomAuthorities.map(async (authority) => ({ authority, ...await readRoomAuthority(db, authority, tx) })),
         ])
         if (!actorDoc.exists) throw new Error('管理者権限がありません')
         if (!targetSnap.exists) throw new Error('ユーザーが見つかりません')
         targetLabel = targetSnap.data()?.displayName ?? ''
-        const managerIds = roomManagerIds(managerDoc.data())
         if (banned && targetAdminDoc.exists) throw new Error('管理者以上のユーザーはBANできません')
         removedAdmin = banned && targetAdminDoc.exists
-        removedRoomManager = banned && managerIds.includes(userId)
+        const removed = banned ? memberships.filter(({ ids }) => ids.includes(userId)) : []
+        removedAuthorities = removed.map(({ authority }) => authority)
         tx.set(userRef, { banned }, { merge: true })
         if (removedAdmin) tx.delete(targetAdminRef)
-        if (removedRoomManager) tx.set(managerRef, roomManagerUpdate(managerIds.filter((id) => id !== userId), me.userId), { merge: true })
+        for (const { ref, ids } of removed) tx.set(ref, roomManagerUpdate(ids.filter((id) => id !== userId), me.userId), { merge: true })
       })
     } catch (err: any) {
       if (['管理者権限がありません', '管理者以上のユーザーはBANできません'].includes(err.message)) {
@@ -2281,7 +2300,7 @@ async function handleUserById(req: VercelRequest, res: VercelResponse, userId: s
       throw err
     }
     await audit(me, banned ? 'user.ban' : 'user.unban', {
-      targetType: 'user', targetId: userId, targetLabel, details: { removedAdmin, removedRoomManager },
+      targetType: 'user', targetId: userId, targetLabel, details: { removedAdmin, removedRoomManager: removedAuthorities.includes('room'), removedAuthorities },
     })
     return res.status(200).json({ success: true })
   }
@@ -2674,7 +2693,7 @@ async function handleNobuRoomReservationById(req: VercelRequest, res: VercelResp
 async function handleNobuRoomSeikyoBlocks(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method Not Allowed' })
   try {
-    await verifyAdmin(req.headers.authorization)
+    await verifyFacilitySettingsAccess(req.headers.authorization, 'nobu-room')
   } catch (err: any) {
     return res.status(err.message === 'Forbidden' ? 403 : 401).json({ error: err.message })
   }
@@ -2732,10 +2751,21 @@ async function handleNobuRoomSettings(req: VercelRequest, res: VercelResponse) {
   return handleFacilitySettings(req, res, 'nobu-room')
 }
 
+const facilityRepresentative = {
+  kobu: 'kobu-representative',
+  'nobu-room': 'nobu-representative',
+} as const
+
+async function verifyFacilitySettingsAccess(authHeader: string | undefined, facility: keyof typeof facilityRepresentative) {
+  const user = await verifyRoomManager(authHeader, true)
+  if (!user.isAdmin && !user.authorities.includes(facilityRepresentative[facility])) throw new Error('Forbidden')
+  return user
+}
+
 async function handleFacilitySettings(req: VercelRequest, res: VercelResponse, facility: 'kobu' | 'nobu-room') {
-  let me: AuditActor
+  let me: Awaited<ReturnType<typeof verifyFacilitySettingsAccess>>
   try {
-    me = await verifyAdmin(req.headers.authorization)
+    me = await verifyFacilitySettingsAccess(req.headers.authorization, facility)
   } catch (err: any) {
     return res.status(err.message === 'Forbidden' ? 403 : 401).json({ error: err.message })
   }
@@ -2763,7 +2793,17 @@ async function handleFacilitySettings(req: VercelRequest, res: VercelResponse, f
   if (req.method !== 'PUT') return res.status(405).json({ error: 'Method Not Allowed' })
 
   const { availableDays, extraDates, excludedDates, timeSlots, perDaySchedule, effectiveFrom,
-    previousEffectiveFrom, saveRecurring = true, saveDated = true, mirrorDateChanges } = req.body ?? {}
+    previousEffectiveFrom, saveRecurring = me.isAdmin, saveDated = true, mirrorDateChanges } = req.body ?? {}
+  if (!me.isAdmin) {
+    const allowed = ['extraDates', 'excludedDates', 'effectiveFrom', 'saveDated', 'saveRecurring',
+      ...(facility === 'nobu-room' ? ['mirrorDateChanges'] : [])]
+    if (saveRecurring !== false || saveDated !== true || Object.keys(req.body ?? {}).some((key) => !allowed.includes(key))) {
+      return res.status(403).json({ error: '追加日・除外日と適用日のみ変更できます' })
+    }
+    if (!isValidDate(effectiveFrom) || effectiveFrom < today) {
+      return res.status(400).json({ error: '適用日は今日以降を指定してください' })
+    }
+  }
   if (typeof saveRecurring !== 'boolean' || typeof saveDated !== 'boolean' || (!saveRecurring && !saveDated)) {
     return res.status(400).json({ error: '保存する設定を指定してください' })
   }
@@ -2794,13 +2834,41 @@ async function handleFacilitySettings(req: VercelRequest, res: VercelResponse, f
   }
 
   const saved = await db.runTransaction(async (tx) => {
+    let immediateDatedSettings = saveDated ? { extraDates, excludedDates, byDate } : null
+    if (!me.isAdmin) {
+      const [membership, user, baseDoc, versions] = await Promise.all([
+        readRoomAuthority(db, facilityRepresentative[facility], tx),
+        tx.get(db.collection('users').doc(me.userId)),
+        tx.get(ref),
+        tx.get(versionsRef.orderBy('effectiveFrom')),
+      ])
+      if (!membership.ids.includes(me.userId) || user.data()?.banned === true) return { forbidden: true }
+      const baseData = baseDoc.data() ?? {}
+      const base = facilityBaseSettings(baseData)
+      const versionsByDate = versions.docs.map((doc) => ({
+        ...facilityBaseSettings(doc.data()), effectiveFrom: doc.data().effectiveFrom,
+      }))
+      const current = readImmediateDatedSettings(baseData) ?? facilityDatedSettings(base, versionsByDate)
+      const changes = [...changedFacilityDates(current.extraDates, extraDates), ...changedFacilityDates(current.excludedDates, excludedDates)]
+      if (changes.some((date) => date < effectiveFrom)) {
+        return { error: '適用日より前の追加日・除外日は変更できません' }
+      }
+      const newestFirst = [...versionsByDate].reverse()
+      const isRegularBookingDay = (date: string) =>
+        (newestFirst.find((version) => version.effectiveFrom <= date) ?? base)
+          .availableDays.includes(new Date(`${date}T00:00:00Z`).getUTCDay())
+      if (extraDates.some((date: string) => !current.extraDates.includes(date) && isRegularBookingDay(date)) ||
+          excludedDates.some((date: string) => !current.excludedDates.includes(date) && !isRegularBookingDay(date))) {
+        return { error: '対象日の登録可能曜日に合わせて追加日・除外日を選び直してください' }
+      }
+      immediateDatedSettings = { extraDates, excludedDates, byDate: current.byDate }
+    }
     const mirror = facility === 'nobu-room' && saveDated && mirrorDateChanges === true
       ? await prepareFacilityDateMirror(db, tx, facility, today, { extraDates, excludedDates })
       : null
     if (mirror?.blockedDates.length) {
       return { error: `農部生協の特定日時間枠があるため、反映できません（${mirror.blockedDates.join('、')}）` }
     }
-    let immediateDatedSettings = saveDated ? { extraDates, excludedDates, byDate } : null
     if (!saveDated && saveRecurring) {
       const baseData = (await tx.get(ref)).data() ?? {}
       if (!readImmediateDatedSettings(baseData)) {
@@ -2844,6 +2912,7 @@ async function handleFacilitySettings(req: VercelRequest, res: VercelResponse, f
   if (!saved) {
     return res.status(409).json({ error: '適用予定が変更されたか、移動先に設定があります。設定を再読み込みしてください' })
   }
+  if ('forbidden' in saved) return res.status(403).json({ error: '設定を変更する権限がありません' })
   if ('error' in saved) return res.status(409).json({ error: saved.error })
 
   let cronWarning: string | undefined
@@ -2860,6 +2929,7 @@ async function handleFacilitySettings(req: VercelRequest, res: VercelResponse, f
     targetType: 'settings', targetId: facility,
     details: {
       mirrored: saved.mirrored,
+      ...(!me.isAdmin ? { effectiveFrom } : {}),
       ...(saveRecurring ? { effectiveFrom, availableDays, timeSlotsCount: timeSlots.length } : {}),
       ...(saveDated ? { extraDatesCount: extraDates.length, excludedDatesCount: excludedDates.length } : {}),
     },

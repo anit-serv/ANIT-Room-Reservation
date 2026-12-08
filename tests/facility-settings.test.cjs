@@ -22,6 +22,7 @@ try {
   Module._load = function (request, ...args) {
     if (request === 'firebase-admin') return { apps: [{}], firestore }
     if (request === '../lib/verifyAdmin') return { verifyAdmin: async () => ({ userId: 'test' }) }
+    if (request === '../lib/verifyRoomManager') return { verifyRoomManager: async () => ({ userId: 'test', isAdmin: true }) }
     return load.call(this, request, ...args)
   }
   adminHandler = require('../api/admin.ts').default

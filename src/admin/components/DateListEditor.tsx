@@ -23,11 +23,12 @@ type Props = {
   conflictLabel?: string
   onMoveConflict?: (date: string) => void
   isDateDisabled?: (date: string) => boolean
+  isRemovalDisabled?: (date: string) => boolean
 }
 
 export default function DateListEditor({
   dates, onChange, emptyText, min, label = '日付を選択して追加',
-  conflictDates = [], conflictLabel, onMoveConflict, isDateDisabled,
+  conflictDates = [], conflictLabel, onMoveConflict, isDateDisabled, isRemovalDisabled,
 }: Props) {
   const [open, setOpen] = useState(false)
   const [err, setErr] = useState<string | null>(null)
@@ -38,6 +39,7 @@ export default function DateListEditor({
   function handleSelect(date: string) {
     setErr(null)
     if (dates.includes(date)) {
+      if (isRemovalDisabled?.(date)) return
       onChange(dates.filter((d) => d !== date))
       return
     }
@@ -107,7 +109,8 @@ export default function DateListEditor({
                 <button
                   onClick={() => remove(d)}
                   title="削除"
-                  className="bg-transparent border-0 cursor-pointer text-ink-pale inline-flex p-0.5 rounded-full hover:text-danger hover:bg-danger-light"
+                  disabled={isRemovalDisabled?.(d)}
+                  className="bg-transparent border-0 cursor-pointer text-ink-pale inline-flex p-0.5 rounded-full hover:text-danger hover:bg-danger-light disabled:opacity-40 disabled:cursor-default"
                 >
                   <span className="icon icon-sm">close</span>
                 </button>

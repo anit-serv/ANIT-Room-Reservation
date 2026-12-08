@@ -1,3 +1,4 @@
+import { isRoomAuthority, roomAuthorities, roomAuthorityLabels, type RoomAuthority } from '../../../lib/roomManagerPermissions'
 import { useEffect, useState, useCallback } from 'react'
 import { useToast } from '../../contexts/ToastContext'
 import { adminFetch } from '../auth'
@@ -12,10 +13,16 @@ type Admin = {
   isAdmin: boolean
   isSuperAdmin: boolean
   isRoomManager: boolean
+  roomAuthorities?: RoomAuthority[]
   addedAt: number | null
   addedBy: string | null
 }
 type TransferUser = { userId: string; displayName: string; banned: boolean }
+
+type Authority = 'super' | 'admin' | RoomAuthority
+const authorityLabel = (authority: Authority) => authority === 'super' ? 'スーパー管理者権限'
+  : authority === 'admin' ? '管理者権限' : roomAuthorityLabels[authority]
+const assignedRoomAuthorities = (admin?: Admin) => admin?.roomAuthorities ?? (admin?.isRoomManager ? ['room' as const] : [])
 
 const ADMINS_CACHE_KEY = 'admins-with-room-manager'
 type AdminsCache = {
@@ -30,9 +37,9 @@ export default function Admins() {
   const [users, setUsers] = useState<TransferUser[]>(cached?.users ?? [])
   const [userSearch, setUserSearch] = useState('')
   const [targetUserId, setTargetUserId] = useState('')
-  const [authority, setAuthority] = useState<'super' | 'admin' | 'room'>('room')
+  const [authority, setAuthority] = useState<Authority>('room')
   const [sourceUserId, setSourceUserId] = useState('')
-  const [editAuthority, setEditAuthority] = useState<'admin' | 'room'>('room')
+  const [editAuthority, setEditAuthority] = useState<Exclude<Authority, 'super'>>('room')
   const [editUserId, setEditUserId] = useState('')
   const [editSearch, setEditSearch] = useState('')
   const [transferLink, setTransferLink] = useState('')
@@ -74,7 +81,7 @@ export default function Admins() {
 
   useEffect(() => { load() }, [load])
 
-  function openTransfer(nextAuthority: 'super' | 'admin' | 'room', sourceId: string) {
+  function openTransfer(nextAuthority: Authority, sourceId: string) {
     const source = admins.find((admin) => admin.userId === sourceId)
     if (!source || (source.isAdmin && sourceId !== me?.userId && !me?.isSuperAdmin)) return
     if (nextAuthority === 'super' && (!me?.isSuperAdmin || sourceId !== me.userId)) return
@@ -90,19 +97,20 @@ export default function Admins() {
 
   function revokeRoomManager() {
     const source = admins.find((admin) => admin.userId === sourceUserId)
-    if (authority !== 'room' || !source?.isRoomManager || source.userId === me?.userId) return
+    if (!isRoomAuthority(authority) || !source || !assignedRoomAuthorities(source).includes(authority) || source.userId === me?.userId) return
+    const label = authorityLabel(authority)
     setConfirmAction({
-      title: '部屋取り権限をはく奪しますか？',
-      message: `「${source.displayName || source.userId}」の部屋取り権限をはく奪します。`,
+      title: `${label}をはく奪しますか？`,
+      message: `「${source.displayName || source.userId}」の${label}をはく奪します。`,
       confirmLabel: 'はく奪',
       onConfirm: async () => {
         const res = await adminFetch('/api/admin/admins/permissions', { method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId: source.userId, authority: 'room', operation: 'remove' }) })
+          body: JSON.stringify({ userId: source.userId, authority, operation: 'remove' }) })
         if (!res.ok) throw new Error((await res.json()).error ?? 'はく奪に失敗しました')
         setConfirmAction(null)
         setTransferOpen(false)
-        showToast(`「${source.displayName || source.userId}」の部屋取り権限をはく奪しました`)
+        showToast(`「${source.displayName || source.userId}」の${label}をはく奪しました`)
         await load()
       },
     })
@@ -111,7 +119,7 @@ export default function Admins() {
   function changeSelectedAuthority() {
     const target = users.find((user) => user.userId === editUserId)
     if (!target || target.userId === me?.userId || target.banned) return
-    const label = editAuthority === 'admin' ? '管理者権限' : '部屋取り権限'
+    const label = authorityLabel(editAuthority)
     const verb = '追加'
     setConfirmAction({
       title: `${label}を${verb}しますか？`,
@@ -136,12 +144,12 @@ export default function Admins() {
     const target = users.find((user) => user.userId === targetUserId)
     if (!target || target.banned || target.userId === me?.userId) return
     if (authority === 'admin' && me?.isSuperAdmin && !sourceUserId) return
-    const label = authority === 'super' ? 'スーパー管理者権限' : authority === 'admin' ? '管理者権限' : '部屋取り権限'
+    const label = authorityLabel(authority)
     const source = authority === 'admin' && me?.isSuperAdmin
       ? admins.find((admin) => admin.userId === sourceUserId) : null
     setConfirmAction({
       title: `${label}を移譲しますか？`,
-      message: `「${target.displayName || target.userId}」に${label}を移譲します。${authority === 'room' ? '現在の部屋取り担当者は権限を失います。' : source ? `「${source.displayName || source.userId}」は管理者権限を失います。` : '移譲後、あなたはこの権限を失います。'}`,
+      message: `「${target.displayName || target.userId}」に${label}を移譲します。${isRoomAuthority(authority) ? '現在の担当者はこの権限を失います。' : source ? `「${source.displayName || source.userId}」は管理者権限を失います。` : '移譲後、あなたはこの権限を失います。'}`,
       confirmLabel: '移譲',
       onConfirm: async () => {
         const res = await adminFetch('/api/admin/admins/transfer', { method: 'POST',
@@ -188,9 +196,9 @@ export default function Admins() {
         <p className="text-sm text-ink-sub mb-3">自分より弱い権限を、登録済みユーザーに追加できます。</p>
         <div className="flex gap-2 flex-wrap">
           <select className="text-input flex-1" aria-label="操作する権限" value={editAuthority}
-            onChange={(event) => { setEditAuthority(event.target.value as 'admin' | 'room'); setEditUserId(''); setGrantLink('') }}>
+            onChange={(event) => { setEditAuthority(event.target.value as Exclude<Authority, 'super'>); setEditUserId(''); setGrantLink('') }}>
             {me?.isSuperAdmin && <option value="admin">管理者権限</option>}
-            <option value="room">部屋取り権限</option>
+            {roomAuthorities.map((role) => <option key={role} value={role}>{roomAuthorityLabels[role]}</option>)}
           </select>
         </div>
         <input className="text-input mt-2" placeholder="ユーザー名で検索" value={editSearch}
@@ -200,8 +208,8 @@ export default function Admins() {
           <option value="">ユーザーを選択</option>
           {users.filter((user) => {
             const role = admins.find((admin) => admin.userId === user.userId)
-            const hasAuthority = editAuthority === 'admin' ? !!role?.isAdmin : !!role?.isRoomManager
-            return user.userId !== me?.userId && (editAuthority === 'room' || !role?.isSuperAdmin) &&
+            const hasAuthority = editAuthority === 'admin' ? !!role?.isAdmin : assignedRoomAuthorities(role).includes(editAuthority)
+            return user.userId !== me?.userId && (isRoomAuthority(editAuthority) || !role?.isSuperAdmin) &&
               !user.banned && !hasAuthority &&
               `${user.displayName} ${user.userId}`.toLowerCase().includes(editSearch.toLowerCase())
           }).map((user) => <option key={user.userId} value={user.userId}>{user.displayName || '名前なし'} ({user.userId})</option>)}
@@ -259,10 +267,10 @@ export default function Admins() {
         <div className="modal-backdrop" onClick={() => setTransferOpen(false)}>
           <div className="modal-card max-w-[560px]" role="dialog" aria-modal="true" aria-labelledby="transfer-title" onClick={(event) => event.stopPropagation()}>
             <div className="flex items-center justify-between mb-3">
-              <h2 id="transfer-title" className="text-base font-bold m-0">{authority === 'super' ? 'スーパー管理者権限' : authority === 'admin' ? '管理者権限' : '部屋取り権限'}の操作</h2>
+              <h2 id="transfer-title" className="text-base font-bold m-0">{authorityLabel(authority)}の操作</h2>
               <button type="button" className="btn-icon-close" aria-label="閉じる" onClick={() => setTransferOpen(false)}><span className="icon">close</span></button>
             </div>
-            <p className="text-sm text-ink-sub mb-3">{authority === 'room' ? '現在の部屋取り担当者全員から権限を外し、移譲先に付与します。' : `権限元: ${admins.find((admin) => admin.userId === sourceUserId)?.displayName || sourceUserId}`}</p>
+            <p className="text-sm text-ink-sub mb-3">{isRoomAuthority(authority) ? '現在の担当者全員からこの権限を外し、移譲先に付与します。' : `権限元: ${admins.find((admin) => admin.userId === sourceUserId)?.displayName || sourceUserId}`}</p>
             {message && <div className="banner-error mb-3">{message}</div>}
             <input className="text-input" placeholder="ユーザー名で検索" value={userSearch}
               onChange={(event) => { setUserSearch(event.target.value); setTargetUserId('') }} />
@@ -270,7 +278,7 @@ export default function Admins() {
               onChange={(event) => setTargetUserId(event.target.value)}>
               <option value="">移譲先を選択</option>
               {users.filter((user) => !user.banned && user.userId !== me?.userId && user.userId !== sourceUserId &&
-                (authority === 'room' ? !admins.some((admin) => admin.isRoomManager && admin.userId === user.userId)
+                (isRoomAuthority(authority) ? !admins.some((admin) => admin.userId === user.userId && assignedRoomAuthorities(admin).includes(authority))
                   : authority === 'admin' ? !admins.some((admin) => admin.isAdmin && admin.userId === user.userId) : true) &&
                 `${user.displayName} ${user.userId}`.toLowerCase().includes(userSearch.toLowerCase()))
                 .map((user) => <option key={user.userId} value={user.userId}>{user.displayName || '名前なし'} ({user.userId})</option>)}
@@ -278,8 +286,8 @@ export default function Admins() {
             <div className="flex flex-wrap gap-2 mt-3">
               <button className="btn-outline" disabled={!targetUserId} onClick={transferSelectedAuthority}>選択したユーザーへ移譲</button>
               <button className="btn-outline" onClick={() => createAuthorityLink('transfer')}>移譲リンクを作成</button>
-              {authority === 'room' && admins.some((admin) => admin.userId === sourceUserId && admin.isRoomManager) &&
-                <button className="btn-danger" onClick={revokeRoomManager}>このユーザーの部屋取り権限をはく奪</button>}
+              {isRoomAuthority(authority) && sourceUserId !== me?.userId && assignedRoomAuthorities(admins.find((admin) => admin.userId === sourceUserId)).includes(authority) &&
+                <button className="btn-danger" onClick={revokeRoomManager}>このユーザーの権限をはく奪</button>}
             </div>
             <p className="text-[0.78rem] text-ink-sub mt-2">リンクは24時間有効で、最初の1人が利用すると無効になります。</p>
             {transferLink && <input className="text-input mt-2" readOnly aria-label="移譲リンク" value={transferLink} onFocus={(event) => event.target.select()} />}
@@ -303,7 +311,7 @@ export default function Admins() {
 function AdminDesktopRow({ admin, me, onTransfer, loading = false }: {
   admin?: Admin
   me?: { userId: string; isSuperAdmin?: boolean } | null
-  onTransfer?: (authority: 'super' | 'admin' | 'room', sourceId: string) => void
+  onTransfer?: (authority: Authority, sourceId: string) => void
   loading?: boolean
 }) {
   return <tr>
@@ -313,7 +321,10 @@ function AdminDesktopRow({ admin, me, onTransfer, loading = false }: {
         <span>{admin?.displayName || '(名前なし)'}</span>
         {admin?.isSuperAdmin && <button type="button" disabled={!me?.isSuperAdmin || me.userId !== admin.userId} onClick={() => onTransfer?.('super', admin.userId)} className="badge badge-super border-0 cursor-pointer disabled:cursor-default" aria-label={`${admin.displayName || '名前なし'}のスーパー管理者権限を移譲`}><span className="icon icon-sm">star</span>スーパー管理者</button>}
         {admin?.isAdmin && !admin.isSuperAdmin && <button type="button" disabled={!me?.isSuperAdmin && me?.userId !== admin.userId} onClick={() => onTransfer?.('admin', admin.userId)} className="badge badge-info border-0 cursor-pointer disabled:cursor-default" aria-label={`${admin.displayName || '名前なし'}の管理者権限を移譲`}><span className="icon icon-sm">shield_person</span>管理者</button>}
-        {admin?.isRoomManager && <button type="button" onClick={() => onTransfer?.('room', admin.userId)} className="badge badge-room border-0 cursor-pointer disabled:cursor-default" aria-label="すべての部屋取り権限を移譲"><span className="icon icon-sm">meeting_room</span>部屋取り</button>}
+        {admin && assignedRoomAuthorities(admin).map((role) => (
+          <button key={role} type="button" onClick={() => onTransfer?.(role, admin.userId)}
+            className="badge badge-room border-0 cursor-pointer"><span className="icon icon-sm">meeting_room</span>{role === 'room' ? '部屋取り' : roomAuthorityLabels[role]}</button>
+        ))}
         {admin && me?.userId === admin.userId && <span className="badge badge-neutral">自分</span>}
       </>}
     </div></td>
@@ -329,7 +340,7 @@ function AdminMobileCard({
   me: { userId: string; isSuperAdmin?: boolean } | null
   open: boolean
   onToggle: () => void
-  onTransfer: (authority: 'super' | 'admin' | 'room', sourceId: string) => void
+  onTransfer: (authority: Authority, sourceId: string) => void
   loading?: boolean
 }) {
   const isSelf = me?.userId === a.userId
@@ -356,8 +367,10 @@ function AdminMobileCard({
             className="badge badge-super border-0 cursor-pointer disabled:cursor-default"><span className="icon icon-sm">star</span>スーパー管理者</button>}
           {a.isAdmin && !a.isSuperAdmin && <button type="button" disabled={!me?.isSuperAdmin && !isSelf} onClick={() => onTransfer('admin', a.userId)}
             className="badge badge-info border-0 cursor-pointer disabled:cursor-default"><span className="icon icon-sm">shield_person</span>管理者</button>}
-          {a.isRoomManager && <button type="button" onClick={() => onTransfer('room', a.userId)}
-            className="badge badge-room border-0 cursor-pointer disabled:cursor-default"><span className="icon icon-sm">meeting_room</span>部屋取り</button>}
+          {assignedRoomAuthorities(a).map((role) => (
+            <button key={role} type="button" onClick={() => onTransfer(role, a.userId)}
+              className="badge badge-room border-0 cursor-pointer"><span className="icon icon-sm">meeting_room</span>{role === 'room' ? '部屋取り' : roomAuthorityLabels[role]}</button>
+          ))}
         </div>
       </div>
 

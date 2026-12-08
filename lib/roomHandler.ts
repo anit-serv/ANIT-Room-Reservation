@@ -4,7 +4,7 @@ import * as admin from 'firebase-admin'
 import * as crypto from 'crypto'
 import { verifyAdmin } from './verifyAdmin'
 import { verifyRoomManager } from './verifyRoomManager'
-import { roomManagerIds, roomManagerUpdate } from './roomManagerPermissions'
+import { isRoomAuthority, readRoomAuthority, roomManagerUpdate } from './roomManagerPermissions'
 import { getRoomDay, getRoomPreferenceConfig, isRoomPreferenceEnabled, minimumModeDate, normalizeRoomList, roomDayRef, roomModeRef, usableRooms } from './roomPreference'
 import { isDateAvailableBySettings, pickTimeSlotsForDate, resolveReservationSettingsForDate, todayJST } from './reservationSettings'
 import { reservationDeadline } from './lotteryOperation'
@@ -211,12 +211,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     if (path === 'transfer-candidates' && req.method === 'GET') {
-      const me = await verifyRoomManager(req.headers.authorization)
-      const [snap, managerSnap] = await Promise.all([
+      const me = await verifyRoomManager(req.headers.authorization, true)
+      const authority = req.query.authority ?? 'room'
+      if (!isRoomAuthority(authority) || !me.authorities.includes(authority)) throw new Error('Forbidden')
+      const [snap, membership] = await Promise.all([
         db.collection('users').get(),
-        db.collection('settings').doc('room-manager').get(),
+        readRoomAuthority(db, authority),
       ])
-      const managerIds = new Set(roomManagerIds(managerSnap.data()))
+      const managerIds = new Set(membership.ids)
       return res.status(200).json({ users: snap.docs
         .filter((doc) => doc.id !== me.userId && doc.data().banned !== true &&
           !managerIds.has(doc.id))
@@ -225,19 +227,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     if (path === 'transfer') {
       if (req.method !== 'POST') return res.status(405).json({ error: 'Method Not Allowed' })
-      const me = await verifyRoomManager(req.headers.authorization)
+      const me = await verifyRoomManager(req.headers.authorization, true)
+      const authority = req.body?.authority ?? 'room'
+      if (!isRoomAuthority(authority) || !me.authorities.includes(authority)) throw new Error('Forbidden')
       const targetId = String(req.body?.userId ?? '')
       if (!targetId || targetId === me.userId) return res.status(400).json({ error: '別のユーザーを指定してください' })
       const targetRef = db.collection('users').doc(targetId)
-      const ref = db.collection('settings').doc('room-manager')
       await db.runTransaction(async (tx) => {
-        const [current, target] = await Promise.all([tx.get(ref), tx.get(targetRef)])
-        const actorAdmin = await tx.get(db.collection('admins').doc(me.userId))
-        const ids = roomManagerIds(current.data())
-        if (!actorAdmin.exists && !ids.includes(me.userId)) throw new Error('Forbidden')
+        const [{ ref, ids }, target, actorAdmin, actorUser] = await Promise.all([
+          readRoomAuthority(db, authority, tx), tx.get(targetRef),
+          tx.get(db.collection('admins').doc(me.userId)), tx.get(db.collection('users').doc(me.userId)),
+        ])
+        if (actorUser.data()?.banned === true || (!actorAdmin.exists && !ids.includes(me.userId))) throw new Error('Forbidden')
         if (!target.exists) throw new Error('移譲先のユーザーが見つかりません')
         if (target.data()?.banned === true) throw new Error('利用停止中のユーザーには移譲できません')
-        if (ids.includes(targetId)) throw new Error('移譲先は既に部屋取り権限を持っています')
+        if (ids.includes(targetId)) throw new Error('移譲先は既にこの権限を持っています')
         const nextIds = actorAdmin.exists ? [targetId] : [...ids.filter((id) => id !== me.userId), targetId]
         tx.set(ref, { ...roomManagerUpdate(nextIds, me.userId),
           displayName: target.data()?.displayName ?? '' })
@@ -247,10 +251,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     if (path === 'transfer-invite') {
       if (req.method !== 'POST') return res.status(405).json({ error: 'Method Not Allowed' })
-      const me = await verifyRoomManager(req.headers.authorization)
+      const me = await verifyRoomManager(req.headers.authorization, true)
+      const authority = req.body?.authority ?? 'room'
+      if (!isRoomAuthority(authority) || !me.authorities.includes(authority)) throw new Error('Forbidden')
       const token = crypto.randomBytes(24).toString('hex')
       const expiresAt = new Date(Date.now() + 24 * 60 * 60_000)
-      await db.collection('invitations').doc(token).set({ kind: 'transfer', authority: 'room',
+      await db.collection('invitations').doc(token).set({ kind: 'transfer', authority,
         sourceId: me.userId, createdBy: me.userId, roomScope: me.isAdmin ? 'all' : 'self',
         createdAt: new Date(), expiresAt, used: false })
       return res.status(201).json({ url: `https://${req.headers.host}/api/admin/invite?token=${token}`,
@@ -318,7 +324,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (err.message === 'Unauthorized' || err.message === 'Forbidden') return authError(res, err)
     if (err.message === '移譲先のユーザーが見つかりません') return res.status(404).json({ error: err.message })
     if (err.message === '利用停止中のユーザーには移譲できません') return res.status(400).json({ error: err.message })
-    if (err.message === '移譲先は既に部屋取り権限を持っています') return res.status(400).json({ error: err.message })
+    if (err.message === '移譲先は既にこの権限を持っています') return res.status(400).json({ error: err.message })
     if (err.message === '移譲先は管理者以上の権限を持っています') return res.status(400).json({ error: err.message })
     if (err.message === '予約後は部屋一覧を変更できません') return res.status(409).json({ error: err.message })
     console.error(err)
