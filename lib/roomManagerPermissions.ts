@@ -17,6 +17,12 @@ export const roomAuthorityLabels = {
 } as const
 
 export type RoomAuthority = keyof typeof roomAuthorityLabels
+export type ManagementAuthority = 'super' | 'admin' | RoomAuthority
+export const shortRoomAuthorityLabels: Record<RoomAuthority, string> = {
+  room: '部屋取り',
+  'nobu-representative': '農部サ代',
+  'kobu-representative': '工部サ代',
+}
 export const roomAuthorities = Object.keys(roomAuthorityLabels) as RoomAuthority[]
 
 export function isRoomAuthority(value: unknown): value is RoomAuthority {
@@ -31,7 +37,7 @@ export async function readRoomAuthority(db: Firestore, authority: RoomAuthority,
   const ref = roomAuthorityRef(db, authority)
   const snapshot = tx ? await tx.get(ref) : await ref.get()
   if (snapshot.exists || authority === 'room') return { ref, ids: roomManagerIds(snapshot.data()) }
-  const supers = db.collection('admins').where('isSuperAdmin', '==', true)
+  const supers = db.collection('admins').where('isSuperAdmin', '==', true).limit(1)
   const admins = tx ? await tx.get(supers) : await supers.get()
   return { ref, ids: admins.docs.map((doc) => doc.id) }
 }
@@ -41,7 +47,7 @@ export async function prepareInitialRepresentatives(db: Firestore, tx: Transacti
   const snapshots = await Promise.all(refs.map((ref) => tx.get(ref)))
   const missing = snapshots.filter((snapshot) => !snapshot.exists)
   if (!missing.length) return () => {}
-  const supers = await tx.get(db.collection('admins').where('isSuperAdmin', '==', true))
+  const supers = await tx.get(db.collection('admins').where('isSuperAdmin', '==', true).limit(1))
   const ids = supers.docs.map((doc) => doc.id)
   return () => {
     for (const snapshot of missing) tx.set(snapshot.ref, roomManagerUpdate(ids, actorId))

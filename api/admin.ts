@@ -1,6 +1,7 @@
 import { isFirestoreQuotaError, DATABASE_QUOTA_MESSAGE, SERVICE_UNAVAILABLE_MESSAGE } from '../lib/serviceErrors'
 import { prepareOperationPlans } from '../lib/operationPlanStore'
 import { prepareFacilityDateMirror } from '../lib/facilityDateMirror'
+import { assertAuthorityCapacity, assertGrantAvailable, AuthorityCapacityError, reserveAdminPlace } from '../lib/authorityLimits'
 import { changedFacilityDates } from '../lib/facilityDateChanges'
 import type { PlanWarning, OperationImpact } from '../lib/operationPlan'
 import { VercelRequest, VercelResponse } from '@vercel/node'
@@ -16,7 +17,7 @@ import { refreshScheduler, markSchedulerDirty } from '../lib/scheduler'
 import { getRoomPreferenceConfig } from '../lib/roomPreference'
 import { refreshLotterySlot } from '../lib/roomAllocation'
 import roomHandler from '../lib/roomHandler'
-import { isRoomAuthority, prepareInitialRepresentatives, readRoomAuthority, roomAuthorities, roomAuthorityRef, roomManagerIds, roomManagerUpdate, type RoomAuthority } from '../lib/roomManagerPermissions'
+import { isRoomAuthority, prepareInitialRepresentatives, readRoomAuthority, roomAuthorities, roomAuthorityRef, roomManagerIds, roomManagerUpdate, type ManagementAuthority, type RoomAuthority } from '../lib/roomManagerPermissions'
 import { verifyRoomManager, verifyRoomUserId } from '../lib/verifyRoomManager'
 import {
   addDaysJST,
@@ -322,6 +323,7 @@ async function handleAuthCallback(req: VercelRequest, res: VercelResponse) {
     }
     return redirectWithAuthCode(res, loginUrl, accessToken)
   } catch (err) {
+    if (err instanceof AuthorityCapacityError) return res.redirect(302, `${loginUrl}?error=permission_limit`)
     const quota = isFirestoreQuotaError(err)
     console.error('OAuth callback failed', { reason: quota ? 'firestore_quota' : 'oauth_or_database_error',
       code: (err as any)?.code ?? null, status: (err as any)?.response?.status ?? null })
@@ -362,10 +364,12 @@ async function redeemAuthorityInvitation(token: string, userId: string, displayN
           !(authority === 'admin' || membership)) throw new Error('権限を追加できません')
       if (authority === 'admin') {
         if (targetAdmin.exists) throw new Error('既に管理者権限があります')
+        await reserveAdminPlace(db, tx)
         tx.set(targetAdminRef, { displayName: targetLabel, addedAt: new Date(), addedBy: sourceId })
-      } else if (membership) {
+      } else if (membership && isRoomAuthority(authority)) {
         const { ids, ref } = membership
         if (ids.includes(userId)) throw new Error('既にこの権限があります')
+        assertAuthorityCapacity(authority, ids.length)
         tx.set(ref, roomManagerUpdate([...ids, userId], sourceId))
       }
     } else if (authority === 'super') {
@@ -373,6 +377,7 @@ async function redeemAuthorityInvitation(token: string, userId: string, displayN
         throw new Error('権限元のスーパー管理者が見つかりません')
       }
       const writeInitialRepresentatives = await prepareInitialRepresentatives(db, tx, sourceId)
+      if (!targetAdmin.exists) await reserveAdminPlace(db, tx)
       writeInitialRepresentatives()
       tx.update(sourceAdmin.ref, { isSuperAdmin: admin.firestore.FieldValue.delete() })
       tx.set(targetAdminRef, { displayName: targetLabel, isSuperAdmin: true,
@@ -1614,10 +1619,29 @@ async function handleReservationsList(req: VercelRequest, res: VercelResponse) {
 }
 
 // ─── 管理者一覧 ───────────────────────────────────────
+function roomAuthoritiesByUser(
+  admins: FirebaseFirestore.QueryDocumentSnapshot[],
+  roleDocs: FirebaseFirestore.DocumentSnapshot[],
+): Map<string, RoomAuthority[]> {
+  const initialRepresentative = admins.find((doc) => doc.data().isSuperAdmin === true)
+  const roles = new Map<string, RoomAuthority[]>()
+  for (const [index, authority] of roomAuthorities.entries()) {
+    const doc = roleDocs[index]
+    const ids = doc.exists || authority === 'room' ? roomManagerIds(doc.data())
+      : initialRepresentative ? [initialRepresentative.id] : []
+    for (const id of ids) {
+      const existing = roles.get(id) ?? []
+      existing.push(authority)
+      roles.set(id, existing)
+    }
+  }
+  return roles
+}
+
 async function handleAdminsList(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method Not Allowed' })
   try {
-    await verifyAdmin(req.headers.authorization)
+    await verifyRoomManager(req.headers.authorization, true)
   } catch (err: any) {
     const status = err.message === 'Forbidden' ? 403 : 401
     return res.status(status).json({ error: err.message })
@@ -1626,12 +1650,9 @@ async function handleAdminsList(req: VercelRequest, res: VercelResponse) {
     db.collection('admins').get(),
     ...roomAuthorities.map((authority) => roomAuthorityRef(db, authority).get()),
   ])
-  const superIds = snapshot.docs.filter((doc) => doc.data().isSuperAdmin === true).map((doc) => doc.id)
-  const idsByRole = new Map(roomAuthorities.map((authority, index) => [
-    authority, roleDocs[index].exists || authority === 'room' ? roomManagerIds(roleDocs[index].data()) : superIds,
-  ]))
-  const authoritiesFor = (id: string) => roomAuthorities.filter((authority) => idsByRole.get(authority)?.includes(id))
-  const managerIds = [...new Set([...idsByRole.values()].flat())]
+  const roles = roomAuthoritiesByUser(snapshot.docs, roleDocs)
+  const authoritiesFor = (id: string) => roles.get(id) ?? []
+  const managerIds = [...roles.keys()]
   const userIds = [...new Set([...snapshot.docs.map((d) => d.id), ...managerIds])]
   const userDocs = userIds.length > 0
     ? await db.getAll(...userIds.map((id) => db.collection('users').doc(id)))
@@ -1717,6 +1738,12 @@ async function handleAdminPermissionLink(req: VercelRequest, res: VercelResponse
   if (authority === 'admin' && !me.isSuperAdmin) {
     return res.status(403).json({ error: 'スーパー管理者のみ管理者権限を追加できます' })
   }
+  try {
+    await assertGrantAvailable(db, authority)
+  } catch (err) {
+    if (err instanceof AuthorityCapacityError) return res.status(409).json({ error: err.message })
+    throw err
+  }
   const token = crypto.randomBytes(24).toString('hex')
   const expiresAt = new Date(Date.now() + 24 * 60 * 60_000)
   await db.collection('invitations').doc(token).set({ kind: 'grant', authority,
@@ -1768,15 +1795,17 @@ async function handleAdminPermissions(req: VercelRequest, res: VercelResponse) {
         if (target.data()?.isSuperAdmin === true) throw new Error('スーパー管理者の権限は変更できません')
         if (operation === 'add') {
           if (target.exists) throw new Error('既に管理者権限があります')
+          await reserveAdminPlace(db, tx)
           tx.set(targetRef, { displayName: targetLabel, addedAt: new Date(), addedBy: me.userId })
         } else {
           if (!target.exists) throw new Error('管理者権限がありません')
           tx.delete(targetRef)
         }
-      } else if (membership) {
+      } else if (membership && isRoomAuthority(authority)) {
         const { ids, ref } = membership
         if (operation === 'add') {
           if (ids.includes(userId)) throw new Error('既にこの権限があります')
+          assertAuthorityCapacity(authority, ids.length)
           ids.push(userId)
         } else {
           if (!ids.includes(userId)) throw new Error('この権限がありません')
@@ -1786,7 +1815,7 @@ async function handleAdminPermissions(req: VercelRequest, res: VercelResponse) {
       }
     })
   } catch (err: any) {
-    return res.status(400).json({ error: err.message })
+    return res.status(err instanceof AuthorityCapacityError ? 409 : 400).json({ error: err.message })
   }
   await audit(me, `admin.${authority}.${operation}`, {
     targetType: isRoomAuthority(authority) ? 'room-manager' : 'admin', targetId: userId, targetLabel,
@@ -1869,6 +1898,7 @@ async function handleAdminTransfer(req: VercelRequest, res: VercelResponse) {
       } else if (authority === 'super') {
         if (source.data()?.isSuperAdmin !== true) throw new Error('スーパー管理者権限がありません')
         const writeInitialRepresentatives = await prepareInitialRepresentatives(db, tx, me.userId)
+        if (!target.exists) await reserveAdminPlace(db, tx)
         writeInitialRepresentatives()
         tx.update(sourceRef, { isSuperAdmin: admin.firestore.FieldValue.delete() })
         tx.set(targetRef, { displayName: targetLabel, isSuperAdmin: true,
@@ -1883,7 +1913,7 @@ async function handleAdminTransfer(req: VercelRequest, res: VercelResponse) {
       }
     })
   } catch (err: any) {
-    return res.status(400).json({ error: err.message })
+    return res.status(err instanceof AuthorityCapacityError ? 409 : 400).json({ error: err.message })
   }
 
   await audit(me, `admin.${authority}.transfer`, {
@@ -2194,11 +2224,14 @@ async function handleUsersList(req: VercelRequest, res: VercelResponse) {
   }
 
   try {
-    const [usersSnap, adminsSnap] = await Promise.all([
+    const [usersSnap, adminsSnap, ...roleDocs] = await Promise.all([
       db.collection('users').get(),
       db.collection('admins').get(),
+      ...roomAuthorities.map((authority) => roomAuthorityRef(db, authority).get()),
     ])
-    const adminIds = new Set(adminsSnap.docs.map((d) => d.id))
+    const adminRoles = new Map<string, ManagementAuthority>(adminsSnap.docs.map((doc) =>
+      [doc.id, doc.data().isSuperAdmin === true ? 'super' : 'admin']))
+    const assignedRoomRoles = roomAuthoritiesByUser(adminsSnap.docs, roleDocs)
     const users = usersSnap.docs.map((d) => {
       const data = d.data()
       return {
@@ -2206,7 +2239,8 @@ async function handleUsersList(req: VercelRequest, res: VercelResponse) {
         displayName: data.displayName ?? '',
         pictureUrl: data.pictureUrl ?? null,
         banned: data.banned ?? false,
-        isAdmin: adminIds.has(d.id),
+        isAdmin: adminRoles.has(d.id),
+        highestAuthority: adminRoles.get(d.id) ?? assignedRoomRoles.get(d.id)?.[0] ?? null,
         lastReservedAt: data.lastReservedAt?.toMillis?.() ?? null,
       }
     })
@@ -2230,15 +2264,20 @@ async function handleUserById(req: VercelRequest, res: VercelResponse, userId: s
   const userRef = db.collection('users').doc(userId)
 
   if (req.method === 'GET') {
-    const [userDoc, resSnap, kobuSnap, nobuRoomSnap, adminDoc, managerDoc] = await Promise.all([
+    const [userDoc, resSnap, kobuSnap, nobuRoomSnap, adminDoc, ...memberships] = await Promise.all([
       userRef.get(),
       db.collection('reservations').where('userId', '==', userId).get(),
       db.collection('kobu_reservations').where('userId', '==', userId).get(),
       db.collection('nobu_room_reservations').where('userId', '==', userId).get(),
       db.collection('admins').doc(userId).get(),
-      db.collection('settings').doc('room-manager').get(),
+      ...roomAuthorities.map(async (authority) => ({ authority, ...await readRoomAuthority(db, authority) })),
     ])
     if (!userDoc.exists) return res.status(404).json({ error: 'ユーザーが見つかりません' })
+    const roomRoles = memberships.filter(({ ids }) => ids.includes(userId)).map(({ authority }) => authority)
+    const isSuperAdmin = adminDoc.data()?.isSuperAdmin === true
+    const authorities: ManagementAuthority[] = [...roomRoles]
+    if (adminDoc.exists) authorities.unshift(isSuperAdmin ? 'super' : 'admin')
+    const banRestriction = userId === me.userId ? 'self' : adminDoc.exists ? 'admin' : null
     const data = userDoc.data()!
     const nobuReservations = resSnap.docs
       .map((d) => ({ id: d.id, ...d.data() } as any))
@@ -2258,9 +2297,11 @@ async function handleUserById(req: VercelRequest, res: VercelResponse, userId: s
         pictureUrl: data.pictureUrl ?? null,
         banned: data.banned ?? false,
         isAdmin: adminDoc.exists,
-        isSuperAdmin: adminDoc.data()?.isSuperAdmin === true,
-        isRoomManager: roomManagerIds(managerDoc.data()).includes(userId),
-        canBan: userId !== me.userId && !adminDoc.exists,
+        isSuperAdmin,
+        isRoomManager: roomRoles.includes('room'),
+        authorities,
+        canBan: banRestriction === null,
+        banRestriction,
         lastReservedAt: data.lastReservedAt?.toMillis?.() ?? null,
       },
       reservations,

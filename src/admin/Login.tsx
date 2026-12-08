@@ -45,6 +45,7 @@ export default function Login() {
       : urlError === 'not_manager'         ? '管理画面へのアクセス権限が必要です'
       : urlError === 'invalid'            ? '認証に失敗しました'
       : urlError === 'invalid_invitation' ? '招待リンクは使用済みか無効です'
+      : urlError === 'permission_limit' ? '権限の人数上限に達しているため、追加できませんでした'
       : 'ログインに失敗しました'
     : null)
 

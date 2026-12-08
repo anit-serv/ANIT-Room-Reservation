@@ -5,6 +5,7 @@ import { adminFetch } from '../auth'
 import { getPageCache, setPageCache } from '../pageCache'
 import Skeleton from '../../components/Skeleton'
 import ConfirmDialog from '../../components/ConfirmDialog'
+import { isRoomAuthority, roomAuthorityLabels, shortRoomAuthorityLabels, type ManagementAuthority } from '../../../lib/roomManagerPermissions'
 
 type User = {
   userId: string
@@ -14,8 +15,13 @@ type User = {
   isAdmin?: boolean
   isSuperAdmin?: boolean
   isRoomManager?: boolean
-  canBan?: boolean
+  highestAuthority?: ManagementAuthority | null
   lastReservedAt: number | null
+}
+
+type UserDetailRecord = User & {
+  authorities: ManagementAuthority[]
+  banRestriction: 'self' | 'admin' | null
 }
 
 type Reservation = {
@@ -36,6 +42,7 @@ const FACILITY_CFG = {
 } as const
 
 const USERS_CACHE_KEY = 'users'
+const hasOtherRole = (user: User) => !user.banned && isRoomAuthority(user.highestAuthority)
 
 export default function Users() {
   const cachedUsers = getPageCache<User[]>(USERS_CACHE_KEY)
@@ -43,7 +50,7 @@ export default function Users() {
   const [loading, setLoading] = useState(!cachedUsers)
   const [error, setError]     = useState<string | null>(null)
   const [search, setSearch]   = useState('')
-  const [tab, setTab]         = useState<'all' | 'banned' | 'admin'>('all')
+  const [tab, setTab]         = useState<'all' | 'banned' | 'admin' | 'other'>('all')
   const [selected, setSelected] = useState<string | null>(null)
   const tabBarRef = useRef<HTMLDivElement>(null)
   const [indicator, setIndicator] = useState({ left: 0, width: 0 })
@@ -54,8 +61,12 @@ export default function Users() {
     const bar = tabBarRef.current
     if (!bar) return
     const btn = bar.querySelector('[data-active="true"]') as HTMLElement | null
-    if (btn) setIndicator({ left: btn.offsetLeft, width: btn.offsetWidth })
-  }, [tab])
+    if (!btn) return
+    const update = () => setIndicator({ left: btn.offsetLeft, width: btn.offsetWidth })
+    update()
+    window.addEventListener('resize', update)
+    return () => window.removeEventListener('resize', update)
+  }, [tab, users])
 
   async function load() {
     if (!getPageCache<User[]>(USERS_CACHE_KEY)) setLoading(true)
@@ -76,6 +87,7 @@ export default function Users() {
     .filter((u) => {
       if (tab === 'banned') return u.banned
       if (tab === 'admin')  return u.isAdmin
+      if (tab === 'other') return hasOtherRole(u)
       return true
     })
     .filter((u) => !search || u.displayName.toLowerCase().includes(search.toLowerCase()))
@@ -84,16 +96,18 @@ export default function Users() {
     all: users.length,
     banned: users.filter((u) => u.banned).length,
     admin: users.filter((u) => u.isAdmin).length,
+    other: users.filter(hasOtherRole).length,
   }
 
   return (
     <div>
       <h1 className="text-2xl font-bold mb-6">ユーザー管理</h1>
 
-      <div ref={tabBarRef} className="relative flex gap-1 mb-4 border-b border-line">
+      <div ref={tabBarRef} className="relative flex gap-1 mb-4 overflow-x-auto no-scrollbar border-b border-line">
         <TabButton active={tab === 'all'}    onClick={() => setTab('all')}    label="全員"  count={counts.all} />
         <TabButton active={tab === 'banned'} onClick={() => setTab('banned')} label="BAN"   count={counts.banned} />
         <TabButton active={tab === 'admin'}  onClick={() => setTab('admin')}  label="管理者" count={counts.admin} />
+        <TabButton active={tab === 'other'}  onClick={() => setTab('other')}  label="その他" count={counts.other} />
         <span
           className="absolute bottom-0 h-0.5 bg-brand transition-[left,width] duration-200 ease-out"
           style={{ left: indicator.left, width: indicator.width }}
@@ -157,6 +171,24 @@ export default function Users() {
   )
 }
 
+function UserStatusBadge({ user, compact = false }: { user?: User; compact?: boolean }) {
+  const authority = user?.highestAuthority ?? (user?.isSuperAdmin ? 'super' : user?.isAdmin ? 'admin' : null)
+  if (user?.banned) return <span className="badge badge-danger"><span className="icon icon-sm" aria-hidden="true">block</span>BAN中</span>
+  if (authority) return <UserAuthorityBadge authority={authority} compact={compact} />
+  return <span className="badge badge-confirmed"><span className="icon icon-sm" aria-hidden="true">check_circle</span>有効</span>
+}
+
+function UserAuthorityBadge({ authority, compact = false }: { authority: ManagementAuthority; compact?: boolean }) {
+  if (authority === 'super') return <span className="badge badge-super"><span className="icon icon-sm" aria-hidden="true">star</span>スーパー管理者</span>
+  if (authority === 'admin') return <span className="badge badge-info"><span className="icon icon-sm" aria-hidden="true">shield_person</span>管理者</span>
+  return (
+    <span className="badge badge-room" title={roomAuthorityLabels[authority]}>
+      <span className="icon icon-sm" aria-hidden="true">meeting_room</span>
+      {compact || authority === 'room' ? shortRoomAuthorityLabels[authority] : roomAuthorityLabels[authority]}
+    </span>
+  )
+}
+
 function UserMobileCard({ u, loading = false, onClick }: { u?: User; loading?: boolean; onClick?: () => void }) {
   return (
     <button
@@ -171,11 +203,7 @@ function UserMobileCard({ u, loading = false, onClick }: { u?: User; loading?: b
         {loading ? <Skeleton className="flex-1" height="15px" /> : <span className="font-medium truncate">{u?.displayName || '(名前なし)'}</span>}
       </div>
       <div className="flex items-center gap-2 shrink-0">
-        {loading ? <Skeleton width="62px" height="22px" style={{ borderRadius: 20 }} /> : u?.isAdmin
-          ? <span className="badge badge-info"><span className="icon icon-sm">shield_person</span>管理者</span>
-          : u?.banned
-            ? <span className="badge badge-danger"><span className="icon icon-sm">block</span>BAN中</span>
-            : <span className="badge badge-confirmed"><span className="icon icon-sm">check_circle</span>有効</span>}
+        {loading ? <Skeleton width="62px" height="22px" style={{ borderRadius: 20 }} /> : <UserStatusBadge user={u} compact />}
         {loading ? <Skeleton width="16px" height="16px" /> : <span className="icon text-ink-pale" style={{ fontSize: 18 }}>chevron_right</span>}
       </div>
     </button>
@@ -191,10 +219,7 @@ function UserDesktopRow({ user, loading = false, onClick }: { user?: User; loadi
       </>}
     </div></td>
     <td data-label="最終予約" className="text-[0.85rem] text-ink-sub">{loading ? <Skeleton width="80px" height="13px" /> : user?.lastReservedAt ? new Date(user.lastReservedAt).toLocaleDateString('ja-JP') : '-'}</td>
-    <td data-label="状態">{loading ? <Skeleton width="72px" height="22px" style={{ borderRadius: 20 }} /> : user?.isAdmin
-      ? <span className="badge badge-info"><span className="icon icon-sm">shield_person</span>管理者</span>
-      : user?.banned ? <span className="badge badge-danger"><span className="icon icon-sm">block</span>BAN中</span>
-      : <span className="badge badge-confirmed"><span className="icon icon-sm">check_circle</span>有効</span>}</td>
+    <td data-label="状態">{loading ? <Skeleton width="72px" height="22px" style={{ borderRadius: 20 }} /> : <UserStatusBadge user={user} />}</td>
     <td>{loading ? <Skeleton width="16px" height="16px" /> : <span className="icon text-ink-pale" style={{ fontSize: 18 }}>chevron_right</span>}</td>
   </tr>
 }
@@ -206,7 +231,7 @@ function TabButton({ active, onClick, label, count }:
       data-active={active}
       onClick={onClick}
       className={
-        'flex items-center gap-1.5 px-4 py-2.5 bg-transparent border-0 cursor-pointer text-[0.9rem] font-medium transition-colors ' +
+        'flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2 sm:px-4 py-2.5 bg-transparent border-0 cursor-pointer text-[0.9rem] font-medium transition-colors ' +
         (active ? 'text-brand font-semibold' : 'text-ink-sub hover:text-ink')
       }
     >
@@ -227,7 +252,7 @@ function UserDetail({
   onUpdated: () => void
 }) {
   const navigate = useNavigate()
-  const [data, setData] = useState<{ user: User; reservations: Reservation[] } | null>(null)
+  const [data, setData] = useState<{ user: UserDetailRecord; reservations: Reservation[] } | null>(null)
   const [working, setWorking] = useState(false)
   const [banConfirm, setBanConfirm] = useState(false)
   const { showToast } = useToast()
@@ -263,7 +288,9 @@ function UserDetail({
         body: JSON.stringify({ banned: next }),
       })
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error ?? '更新に失敗しました')
-      setData({ ...data, user: { ...data.user, banned: next, isAdmin: next ? false : data.user.isAdmin, isSuperAdmin: next ? false : data.user.isSuperAdmin, isRoomManager: next ? false : data.user.isRoomManager } })
+      setData({ ...data, user: { ...data.user, banned: next,
+        ...(next ? { authorities: [], isAdmin: false, isSuperAdmin: false, isRoomManager: false } : {}),
+      } })
       showToast(next ? 'BANしました' : 'BANを解除しました')
       setBanConfirm(false)
       onUpdated()
@@ -288,17 +315,23 @@ function UserDetail({
                 ? <img src={data.user.pictureUrl} alt="" className="avatar avatar-lg" />
                 : <span className="avatar-fallback avatar-lg"><span className="icon icon-lg">account_circle</span></span>}
               <div className="flex-1 min-w-0">
-                <div className="font-bold">{data.user.displayName || '(名前なし)'}</div>
+                <div className="font-bold [overflow-wrap:anywhere]">{data.user.displayName || '(名前なし)'}</div>
               </div>
               <button className="btn-icon-close shrink-0" onClick={onClose} aria-label="閉じる">
                 <span className="icon">close</span>
               </button>
             </div>
 
-            {!data.user.banned && !data.user.canBan ? (
+            {data.user.authorities.length > 0 && (
+              <div className="mb-4 flex flex-wrap gap-1.5" role="group" aria-label="付与済みロール">
+                {data.user.authorities.map((authority) => <UserAuthorityBadge key={authority} authority={authority} />)}
+              </div>
+            )}
+
+            {!data.user.banned && data.user.banRestriction ? (
               <div className="bg-link-light text-link border border-link rounded-xl px-4 py-3 mb-4 text-[0.9rem] font-medium">
                 <span className="icon icon-sm align-middle">shield_person</span>
-                {' '}自分自身と管理者以上のユーザーはBANできません
+                {' '}{data.user.banRestriction === 'self' ? '自分自身はBANできません' : '管理者はBANできません'}
               </div>
             ) : (
               <button

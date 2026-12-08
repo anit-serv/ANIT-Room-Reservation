@@ -36,6 +36,7 @@ export default function AdminLayout() {
   const [me, setMe] = useState<AdminMe | null>(null)
   const settingsLinks = me ? SETTINGS_LINKS.filter(({ path }) => me.isAdmin || canAccessSettingsPath(path, me.authorities)) : []
   const onDashboard = location.pathname.replace(/\/+$/, '') === '/admin'
+  const onAdmins = location.pathname.replace(/\/+$/, '') === '/admin/admins'
 
   const reservationsOpen = location.pathname.startsWith('/admin/reservations')
   const settingsOpen     = location.pathname.startsWith('/admin/settings')
@@ -293,26 +294,21 @@ export default function AdminLayout() {
             </div>
           </div>
 
-          {me?.isAdmin && <>
-          <NavLink to="/admin/users"
+          {me?.isAdmin && <NavLink to="/admin/users"
             className={({ isActive }) => LINK_BASE + (isActive ? LINK_ACTIVE : LINK_IDLE)}>
             <span className="icon">group</span>
             <span>ユーザー</span>
-          </NavLink>
-
+          </NavLink>}
           <NavLink to="/admin/admins"
             className={({ isActive }) => LINK_BASE + (isActive ? LINK_ACTIVE : LINK_IDLE)}>
             <span className="icon">shield_person</span>
-            <span>管理者</span>
+            <span>ロール管理</span>
           </NavLink>
-
-          <NavLink to="/admin/logs"
+          {me?.isAdmin && <NavLink to="/admin/logs"
             className={({ isActive }) => LINK_BASE + (isActive ? LINK_ACTIVE : LINK_IDLE)}>
             <span className="icon">history</span>
             <span>監査ログ</span>
-          </NavLink>
-
-          </>}
+          </NavLink>}
         </nav>
 
         <div className="flex items-center gap-2 px-3 py-2.5 text-[0.85rem] text-ink-sub border-t border-line mt-2 max-md:hidden">
@@ -359,7 +355,7 @@ export default function AdminLayout() {
         )}
       </aside>
       <main className={MAIN_CLS}>
-        {!me ? <AdminAuthLoading /> : me.isAdmin || onDashboard || canAccessSettingsPath(location.pathname, me.authorities)
+        {!me ? <AdminAuthLoading /> : me.isAdmin || onDashboard || onAdmins || canAccessSettingsPath(location.pathname, me.authorities)
           ? <Outlet context={{ ...me, updateAuthorities, logout } satisfies AdminOutletContext} /> : <Navigate to="/admin" replace />}
       </main>
     </div>
