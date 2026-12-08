@@ -6,7 +6,10 @@ import { ROOM_SETTINGS_PATH, canAccessSettingsPath } from './roomRoutes'
 import type { RoomAuthority } from '../../lib/roomManagerPermissions'
 
 export type AdminMe = { userId: string; displayName: string; pictureUrl: string | null; isAdmin: boolean; isSuperAdmin: boolean; authorities: RoomAuthority[] }
-export type AdminOutletContext = AdminMe & { updateAuthorities: (authorities: RoomAuthority[]) => void }
+export type AdminOutletContext = AdminMe & {
+  updateAuthorities: (authorities: RoomAuthority[]) => void
+  logout: () => void
+}
 type DropdownData = { for: 'reservations' | 'settings'; top: number; left: number; width: number }
 
 const SIDEBAR_CLS = 'w-60 bg-surface border-r border-line p-3 pt-5 flex flex-col sticky top-0 h-dvh max-md:w-full max-md:h-auto max-md:static max-md:border-r-0 max-md:border-b max-md:p-3 max-md:relative'
@@ -183,7 +186,7 @@ export default function AdminLayout() {
       .catch((error) => setAuthError(error.message ?? 'サーバーへ接続できませんでした'))
   }, [navigate])
 
-  function handleLogout() {
+  function logout() {
     clearAdminToken()
     navigate('/admin/login', { replace: true })
   }
@@ -310,10 +313,6 @@ export default function AdminLayout() {
           </NavLink>
 
           </>}
-          {me && <button type="button" onClick={handleLogout}
-            className={LINK_BASE + LINK_IDLE + ' md:hidden bg-transparent border-0 cursor-pointer'}>
-            <span className="icon">logout</span>ログアウト
-          </button>}
         </nav>
 
         <div className="flex items-center gap-2 px-3 py-2.5 text-[0.85rem] text-ink-sub border-t border-line mt-2 max-md:hidden">
@@ -322,11 +321,11 @@ export default function AdminLayout() {
             : <span className="icon">account_circle</span>}
           {!me ? <Skeleton className="flex-1" height="13px" /> : <span className="truncate">{me.displayName}</span>}
         </div>
-        {me ? <button
-          onClick={handleLogout}
+        {me ? <button type="button"
+          onClick={logout}
           className="flex items-center gap-2.5 px-3 py-2.5 rounded-lg border-0 bg-transparent text-ink-sub cursor-pointer text-[0.9rem] text-left hover:bg-bg hover:text-danger max-md:hidden"
         >
-          <span className="icon">logout</span>ログアウト
+          <span className="icon" aria-hidden="true">logout</span>ログアウト
         </button> : <Skeleton height="38px" className="w-full max-md:hidden" />}
 
         {/* モバイル: ボタン直下ドロップダウン（aside 相対）
@@ -361,7 +360,7 @@ export default function AdminLayout() {
       </aside>
       <main className={MAIN_CLS}>
         {!me ? <AdminAuthLoading /> : me.isAdmin || onDashboard || canAccessSettingsPath(location.pathname, me.authorities)
-          ? <Outlet context={{ ...me, updateAuthorities } satisfies AdminOutletContext} /> : <Navigate to="/admin" replace />}
+          ? <Outlet context={{ ...me, updateAuthorities, logout } satisfies AdminOutletContext} /> : <Navigate to="/admin" replace />}
       </main>
     </div>
   )

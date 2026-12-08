@@ -3,7 +3,7 @@ import { Link, useNavigate, useOutletContext } from 'react-router-dom'
 import { adminFetch } from '../auth'
 import { getPageCache, setPageCache } from '../pageCache'
 import Skeleton from '../../components/Skeleton'
-import type { AdminMe } from '../AdminLayout'
+import type { AdminOutletContext } from '../AdminLayout'
 
 type Stats = {
   nobu:     { pending: number; confirmed: number; today: number }
@@ -116,7 +116,7 @@ const SECTION_HEADER = 'flex justify-between items-center px-4 py-3 border-b bor
 const DASHBOARD_POLL_MS = 60_000
 export default function Dashboard() {
   const navigate = useNavigate()
-  const me = useOutletContext<AdminMe>()
+  const me = useOutletContext<AdminOutletContext>()
   const canManage = me.isAdmin
   const cacheKey = `dashboard:${me.userId}:${canManage}`
   const [data, setData] = useState<DashboardData | null>(() => getPageCache<DashboardData>(cacheKey) ?? null)
@@ -146,28 +146,38 @@ export default function Dashboard() {
     return () => window.clearInterval(id)
   }, [load])
 
-  if (error && !data) return <div className="banner-error">{error}</div>
-  if (!data) return <DashboardSkeleton canManage={canManage} />
+  const header = (
+    <div className="mb-6 md:flex md:flex-wrap md:items-baseline md:justify-between md:gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-3 md:contents">
+        <h1 className="text-2xl font-bold m-0">ダッシュボード</h1>
+        <button type="button" onClick={me.logout} className="btn-outline w-auto px-3 py-1.5 md:hidden">
+          <span className="icon icon-sm" aria-hidden="true">logout</span>ログアウト
+        </button>
+      </div>
+      <p className="text-ink-sub text-[0.9rem] mt-2 mb-0 md:mt-0">
+        ようこそ、<strong>{me.displayName}</strong>さん
+        {me.isSuperAdmin && (
+          <span className="badge badge-super ml-2">
+            <span className="icon icon-sm" aria-hidden="true">star</span>スーパー管理者
+          </span>
+        )}
+      </p>
+    </div>
+  )
+
+  if (!data) return (
+    <div>
+      {header}
+      {error ? <div className="banner-error">{error}</div> : <DashboardSkeleton canManage={canManage} />}
+    </div>
+  )
 
   const { stats, upcoming = [], pendingChange, recentLogs = [] } = data
   const today = todayDateKey()
 
   return (
     <div>
-      <div className="flex items-baseline justify-between mb-6 flex-wrap gap-2">
-        <h1 className="text-2xl font-bold m-0">ダッシュボード</h1>
-        {me && (
-          <span className="text-ink-sub text-[0.9rem]">
-            ようこそ、<strong>{me.displayName}</strong>
-            {me.isSuperAdmin && (
-              <span className="badge badge-super ml-2">
-                <span className="icon icon-sm">star</span>スーパー管理者
-              </span>
-            )}
-            {' '}さん
-          </span>
-        )}
-      </div>
+      {header}
 
       {/* 農部生協 適用予定通知 */}
       {canManage && pendingChange && (
@@ -282,11 +292,6 @@ function EmptyState({ icon, text }: { icon: string; text: string }) {
 
 function DashboardSkeleton({ canManage }: { canManage: boolean }) {
   return (
-    <div>
-      <div className="flex items-baseline justify-between mb-6">
-        <Skeleton width="180px" height="28px" />
-        <Skeleton width="150px" height="16px" />
-      </div>
       <div className={canManage ? DASHBOARD_GRID : undefined}>
         <div>
           <FacilityLabel icon="grass" label="農部生協" loading />
@@ -305,7 +310,6 @@ function DashboardSkeleton({ canManage }: { canManage: boolean }) {
           <DashboardPanel title="最近のアクティビティ" icon="history" action={<span />} loading><div className="flex flex-col">{[0,1,2,3].map((i) => <ActivityRow key={i} loading />)}</div></DashboardPanel>
         </div>}
       </div>
-    </div>
   )
 }
 

@@ -347,22 +347,23 @@ function AdminMobileCard({
 
   return (
     <div className={`border-b border-line last:border-b-0 ${loading ? 'skeleton-layout' : ''}`} aria-busy={loading} ref={(el) => { if (el) el.inert = loading }}>
-      <div className="w-full flex items-center gap-3 px-4 py-3 text-left bg-transparent border-0 hover:bg-[#fafbfc] transition-colors">
-        <button type="button" className="flex flex-1 min-w-0 items-center gap-3 text-left bg-transparent border-0 cursor-pointer" onClick={onToggle} aria-expanded={open}>
+      <button type="button"
+        className="flex w-full items-center gap-3 px-4 py-3 text-left bg-transparent border-0 cursor-pointer hover:bg-[#fafbfc] transition-colors"
+        onClick={onToggle} aria-expanded={open}>
         {a.pictureUrl
           ? <img src={a.pictureUrl} alt="" className="avatar shrink-0" />
           : <span className="avatar-fallback shrink-0"><span className="icon">account_circle</span></span>}
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="font-medium">{a.displayName || '(名前なし)'}</span>
+            <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{a.displayName || '(名前なし)'}</span>
             {isSelf && <span className="badge badge-neutral">自分</span>}
           </div>
         </div>
-          <span className={`icon text-ink-pale transition-transform duration-200 ${open ? 'rotate-180' : ''}`}>
+          <span className={`icon shrink-0 text-ink-pale transition-transform duration-200 ${open ? 'rotate-180' : ''}`}>
             expand_more
           </span>
-        </button>
-        <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+      </button>
+      <div className="flex flex-wrap items-center gap-1.5 px-4 pb-3">
           {a.isSuperAdmin && <button type="button" disabled={!me?.isSuperAdmin || !isSelf} onClick={() => onTransfer('super', a.userId)}
             className="badge badge-super border-0 cursor-pointer disabled:cursor-default"><span className="icon icon-sm">star</span>スーパー管理者</button>}
           {a.isAdmin && !a.isSuperAdmin && <button type="button" disabled={!me?.isSuperAdmin && !isSelf} onClick={() => onTransfer('admin', a.userId)}
@@ -371,7 +372,6 @@ function AdminMobileCard({
             <button key={role} type="button" onClick={() => onTransfer(role, a.userId)}
               className="badge badge-room border-0 cursor-pointer"><span className="icon icon-sm">meeting_room</span>{role === 'room' ? '部屋取り' : roomAuthorityLabels[role]}</button>
           ))}
-        </div>
       </div>
 
       <div className={`grid transition-all duration-200 ease-out ${open ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'}`}>
